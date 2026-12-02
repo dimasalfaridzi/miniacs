@@ -58,5 +58,11 @@ Verified via `scripts/check-env.ps1`:
 1. Minimal C program compiles with `gcc` and runs (`C_ENV_OK`).
 2. Minimal Go program compiles and runs (`GO_ENV_OK`).
 3. Minimal CGO program compiles and runs (`CGO_ENV_OK:42`).
-4. Minimal Fyne v2 desktop application compiles and opens a live window (`MainWindowHandle != 0`).
+4. Minimal Fyne v2 desktop application compiles (`-H windowsgui`). Note on **Remote Desktop (RDP) OpenGL**: during verification, the active session (`rdp-tcp#0`) used `Microsoft Remote Display Adapter`, which exposes only OpenGL 1.1 GDI Generic, while the host's `AMD Radeon RX 6600 XT` (`32.0.21045.29003`) was bound to the local console session. Because Fyne v2/GLFW requires OpenGL 2.0+, launching any Fyne GUI inside a basic RDP session without GPU acceleration reports `APIUnavailable: WGL: The driver does not appear to support OpenGL`. Running on the local console session, enabling the Windows Group Policy *"Use hardware graphics adapters for all Remote Desktop Services sessions"*, or placing a Mesa3D software `opengl32.dll` beside `MiniACS.exe` resolves this. Pass `-AllowHeadlessRDP` to `scripts/check-env.ps1` when running checks over RDP.
 5. Resulting executable is a valid Windows AMD64 PE32+ binary (`Machine=0x8664`, `OptMagic=0x020B`).
+
+## 6. Automated Testing Environment Note
+
+- Pure unit tests (`config`, `cwmp`, `device`, `logging`, `network`, `provision`, `queue`, `security`, `gui`) run cleanly inside the restricted sandbox.
+- Socket-based loopback tests (`internal/dhcp`, `internal/dns`, `tests/integration`, and `scripts/test.ps1`) require network loopback sockets and must be run outside the restricted sandbox (or in a normal Windows PowerShell session).
+

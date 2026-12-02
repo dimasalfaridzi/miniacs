@@ -119,7 +119,10 @@ func (q *Queue) Enqueue(t Task, now time.Time) (Task, error) {
 
 	for _, existing := range q.tasks {
 		if existing.DeviceKey == t.DeviceKey && existing.DedupKey == t.DedupKey {
-			if existing.Status == StatusPending || existing.Status == StatusInProgress || existing.Status == StatusCompleted {
+			if existing.Status == StatusPending || existing.Status == StatusInProgress {
+				return Task{}, ErrDuplicate
+			}
+			if !t.ReadOnly && existing.Status == StatusCompleted {
 				return Task{}, ErrDuplicate
 			}
 		}

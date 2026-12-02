@@ -1,0 +1,33 @@
+# Changelog
+
+## [1.0.0] - 2026-12-02
+
+### Added
+- Packaging pipeline (`scripts/build.ps1`, `versioninfo.json`, `assets/MiniACS.exe.manifest`, `tools/genicon`) producing static standalone `dist\MiniACS.exe` and `dist\MiniACS-debug.exe`.
+- Complete integration suite (`tests/integration`, including external `cpesim` end-to-end `Controller` test) and synthetic TR-069 CPE simulator (`tests/simulator`, `cmd/cpesim`).
+- Updated `scripts/check-env.ps1` with `-H windowsgui` GUI window check and `-AllowHeadlessRDP` handling for RDP OpenGL 1.1 sessions.
+- Full documentation set (`README.md`, `CHANGELOG.md`, `docs/ENVIRONMENT.md`, `docs/ARCHITECTURE.md`, `docs/PROTOCOL.md`, `docs/SECURITY.md`, `docs/USER-GUIDE.md`).
+
+## [0.4.0] - 2026-12-02
+
+### Added
+- Provisioning engine (`internal/provision`) with `GetParameterNames` writability gate, `SetParameterValues` execution, URL readback, and explicit `DestinationVerified=false` tracking.
+- Fyne v2 9-tab desktop GUI (`internal/gui`) with Monitor/Provisioning mode banner, sortable Devices table, DPAPI profile editor, CWMP Inspector, and live log viewer.
+
+## [0.3.0] - 2026-12-02
+
+### Added
+- CWMP HTTP server, XML-hardened SOAP parser/serializer (`cwmp-1-0`..`1-4`), cookie + IP-fallback session manager, timeout reaper, and sanitized SOAP inspector (`internal/cwmp`).
+- In-memory device registry (`internal/device`) and per-device FIFO async RPC task queue (`internal/queue`).
+
+## [0.2.0] - 2026-12-02
+
+### Added
+- Windows adapter enumeration (`GetAdaptersAddresses`), isolation validator, `netsh` configurator with `recovery.json`, and `scripts/recover-network.ps1` (`internal/network`).
+- Isolated DHCPv4 server with TR-069 Option 43 & Option 125 (`internal/dhcp`) and local authoritative UDP/TCP DNS responder (`internal/dns`).
+
+## [0.1.0] - 2026-12-02
+
+### Added
+- Environment diagnosis (`docs/ENVIRONMENT.md`), `scripts/env.ps1`, `scripts/check-env.ps1`.
+- Core foundation: centralized log redaction (`internal/logging`), DPAPI & elevation (`internal/security`), validated atomic JSON config (`internal/config`).

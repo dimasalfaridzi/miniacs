@@ -59,14 +59,47 @@ func TestQueueModesDeduplicationAndExpiration(t *testing.T) {
 	}
 	q.Complete(got2.ID, "Applied", false, now.Add(3*time.Second))
 
-	// Completed task must not be duplicated.
+	// Completed write task must not be duplicated.
 	_, err = q.Enqueue(Task{
 		DeviceKey: "001122-IGD-SN1",
 		Kind:      KindProvisionProfile,
+		ReadOnly:  false,
 		DedupKey:  ComputeProfileDedupKey("001122-IGD-SN1", prof),
 	}, now.Add(4*time.Second))
 	if !errors.Is(err, ErrDuplicate) {
-		t.Fatalf("expected ErrDuplicate for already-completed task, got %v", err)
+		t.Fatalf("expected ErrDuplicate for already-completed write task, got %v", err)
+	}
+
+	// Read-only task CAN be re-enqueued after completion, though blocked while active.
+	ro1, err := q.Enqueue(Task{
+		DeviceKey: "001122-IGD-SN1",
+		Kind:      KindGetParameterValues,
+		ReadOnly:  true,
+		ParamPath: "Device.ManagementServer.",
+	}, now.Add(4*time.Second))
+	if err != nil {
+		t.Fatalf("enqueue read-only 1: %v", err)
+	}
+	if _, err := q.Enqueue(Task{
+		DeviceKey: "001122-IGD-SN1",
+		Kind:      KindGetParameterValues,
+		ReadOnly:  true,
+		ParamPath: "Device.ManagementServer.",
+	}, now.Add(4*time.Second)); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("expected ErrDuplicate while read-only task is pending, got %v", err)
+	}
+	popRO := q.NextDeliverable("001122-IGD-SN1", config.ModeMonitor, now.Add(5*time.Second))
+	if popRO == nil || popRO.ID != ro1.ID {
+		t.Fatalf("expected read-only task popped")
+	}
+	q.Complete(ro1.ID, "OK", false, now.Add(6*time.Second))
+	if _, err := q.Enqueue(Task{
+		DeviceKey: "001122-IGD-SN1",
+		Kind:      KindGetParameterValues,
+		ReadOnly:  true,
+		ParamPath: "Device.ManagementServer.",
+	}, now.Add(7*time.Second)); err != nil {
+		t.Fatalf("expected completed read-only task to be re-enqueueable, got %v", err)
 	}
 
 	// Expiration test.

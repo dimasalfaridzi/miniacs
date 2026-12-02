@@ -97,6 +97,23 @@ type TransferCompleteRequest struct {
 	CompleteTime string `xml:"CompleteTime"`
 }
 
+// GetParameterNamesRequest holds decoded fields from an ACS GetParameterNames RPC.
+type GetParameterNamesRequest struct {
+	ParameterPath string `xml:"ParameterPath"`
+	NextLevel     string `xml:"NextLevel"`
+}
+
+// GetParameterValuesRequest holds decoded fields from an ACS GetParameterValues RPC.
+type GetParameterValuesRequest struct {
+	ParameterNames []string `xml:"ParameterNames>string"`
+}
+
+// SetParameterValuesRequest holds decoded fields from an ACS SetParameterValues RPC.
+type SetParameterValuesRequest struct {
+	ParameterList []ParameterValueStruct `xml:"ParameterList>ParameterValueStruct"`
+	ParameterKey  string                 `xml:"ParameterKey"`
+}
+
 // SetParamFault captures a per-parameter fault inside a CWMP Fault detail.
 type SetParamFault struct {
 	ParameterName string `xml:"ParameterName"`
@@ -123,8 +140,11 @@ type ParsedEnvelope struct {
 	Method                 string
 	Inform                 *InformRequest
 	GetRPCMethodsResp      *GetRPCMethodsResponse
+	GetParameterNamesReq   *GetParameterNamesRequest
 	GetParameterNamesResp  *GetParameterNamesResponse
+	GetParameterValuesReq  *GetParameterValuesRequest
 	GetParameterValuesResp *GetParameterValuesResponse
+	SetParameterValuesReq  *SetParameterValuesRequest
 	SetParameterValuesResp *SetParameterValuesResponse
 	TransferComplete       *TransferCompleteRequest
 	Fault                  *SOAPFault
@@ -330,18 +350,36 @@ func decodeBodyMethod(env *ParsedEnvelope, method string, raw []byte) error {
 			return fmt.Errorf("decode GetRPCMethodsResponse: %w", err)
 		}
 		env.GetRPCMethodsResp = &v
+	case "GetParameterNames":
+		var v GetParameterNamesRequest
+		if err := xml.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("decode GetParameterNames: %w", err)
+		}
+		env.GetParameterNamesReq = &v
 	case "GetParameterNamesResponse":
 		var v GetParameterNamesResponse
 		if err := xml.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("decode GetParameterNamesResponse: %w", err)
 		}
 		env.GetParameterNamesResp = &v
+	case "GetParameterValues":
+		var v GetParameterValuesRequest
+		if err := xml.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("decode GetParameterValues: %w", err)
+		}
+		env.GetParameterValuesReq = &v
 	case "GetParameterValuesResponse":
 		var v GetParameterValuesResponse
 		if err := xml.Unmarshal(raw, &v); err != nil {
 			return fmt.Errorf("decode GetParameterValuesResponse: %w", err)
 		}
 		env.GetParameterValuesResp = &v
+	case "SetParameterValues":
+		var v SetParameterValuesRequest
+		if err := xml.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("decode SetParameterValues: %w", err)
+		}
+		env.SetParameterValuesReq = &v
 	case "SetParameterValuesResponse":
 		var v SetParameterValuesResponse
 		if err := xml.Unmarshal(raw, &v); err != nil {

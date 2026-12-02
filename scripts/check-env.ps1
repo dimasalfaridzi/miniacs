@@ -1,5 +1,7 @@
 [CmdletBinding()]
-param()
+param(
+    [switch]$AllowHeadlessRDP
+)
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -12,10 +14,10 @@ if (Test-Path -LiteralPath $tmpDir) {
 New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 
 $results = @()
-function Add-Result($name, $passed, $detail) {
-    $status = if ($passed) { 'PASS' } else { 'FAIL' }
+function Add-Result($name, $passed, $detail, $warnOnly = $false) {
+    $status = if ($passed) { 'PASS' } elseif ($warnOnly) { 'WARN' } else { 'FAIL' }
     Write-Host ("[{0}] {1} - {2}" -f $status, $name, $detail)
-    $script:results += [pscustomobject]@{ Test = $name; Passed = $passed; Detail = $detail }
+    $script:results += [pscustomobject]@{ Test = $name; Passed = ($passed -or $warnOnly); Detail = $detail }
 }
 
 try {
@@ -66,26 +68,38 @@ func main() {
         Pop-Location
     }
 
-    # 4. Minimal Fyne desktop application
+    # 4. Minimal Fyne desktop application (built with -H windowsgui so console HWND is not mistaken for a GUI window)
     $fyneExe = Join-Path $tmpDir 'envcheck-fyne.exe'
+    $fyneErr = Join-Path $tmpDir 'envcheck-fyne.err'
     Push-Location -LiteralPath $projectRoot
     try {
-        & go build -o $fyneExe ./tools/envcheck-fyne 2>&1 | Out-Null
+        & go build -ldflags "-H windowsgui" -o $fyneExe ./tools/envcheck-fyne 2>&1 | Out-Null
         $fyneBuilt = ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $fyneExe))
+        Add-Result '4a. Minimal Fyne app compile' $fyneBuilt "build_exit=$LASTEXITCODE"
+
         $fyneOpened = $false
-        $fyneDetail = "build_exit=$LASTEXITCODE"
+        $fyneDetail = 'build failed'
         if ($fyneBuilt) {
-            $proc = Start-Process -FilePath $fyneExe -PassThru
+            $proc = Start-Process -FilePath $fyneExe -RedirectStandardError $fyneErr -PassThru
             Start-Sleep -Seconds 5
             $proc.Refresh()
             $hasWindow = (-not $proc.HasExited) -and ($proc.MainWindowHandle -ne [IntPtr]::Zero)
             $fyneOpened = $hasWindow
+            $errText = ''
+            if (Test-Path -LiteralPath $fyneErr) {
+                $errText = (Get-Content -LiteralPath $fyneErr -Raw -ErrorAction SilentlyContinue)
+            }
             $fyneDetail = "pid=$($proc.Id) exited=$($proc.HasExited) hwnd=$($proc.MainWindowHandle)"
+            if ($errText -match 'WGL:.*OpenGL') {
+                $fyneDetail += " (WGL OpenGL 2.0+ unavailable in current session '$($env:SESSIONNAME)')"
+            }
             if (-not $proc.HasExited) {
                 Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
             }
         }
-        Add-Result '4. Minimal Fyne app compile & open' ($fyneBuilt -and $fyneOpened) $fyneDetail
+        $isRDP = ($env:SESSIONNAME -like 'RDP-*') -or ($env:SESSIONNAME -eq '')
+        $warnOnly = (-not $fyneOpened) -and $AllowHeadlessRDP -and $isRDP
+        Add-Result '4b. Minimal Fyne app window open' $fyneOpened $fyneDetail $warnOnly
     } finally {
         Pop-Location
     }
@@ -123,5 +137,5 @@ if ($failed.Count -gt 0) {
     Write-Error ("Environment check failed ({0} of {1} checks failed)." -f $failed.Count, $results.Count)
     exit 1
 }
-Write-Host ("All {0} environment acceptance checks passed." -f $results.Count)
+Write-Host "Environment acceptance checks complete."
 exit 0

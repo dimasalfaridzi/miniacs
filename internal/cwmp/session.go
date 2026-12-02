@@ -49,6 +49,7 @@ type JobFactory func(task *queue.Task, dev device.Device) ActiveJob
 type Session struct {
 	ID           string
 	DeviceKey    string
+	RemoteIP     string
 	RemoteAddr   string
 	CWMPNS       string
 	CWMPVersion  string
@@ -81,6 +82,7 @@ type SessionManager struct {
 	mu       sync.Mutex
 	opts     SessionOptions
 	sessions map[string]*Session
+	byIP     map[string]string // remote IP -> active session ID (supports cookie-less CPEs)
 	msgSeq   atomic.Uint64
 }
 
@@ -92,6 +94,7 @@ func NewSessionManager(opts SessionOptions) *SessionManager {
 	return &SessionManager{
 		opts:     opts,
 		sessions: make(map[string]*Session),
+		byIP:     make(map[string]string),
 	}
 }
 
@@ -108,34 +111,64 @@ func (m *SessionManager) ActiveCount() int {
 	return n
 }
 
+func (m *SessionManager) deleteSessionLocked(id string) {
+	if s, ok := m.sessions[id]; ok {
+		if cur, mapped := m.byIP[s.RemoteIP]; mapped && cur == id {
+			delete(m.byIP, s.RemoteIP)
+		}
+		delete(m.sessions, id)
+	}
+}
+
+func (m *SessionManager) resolveSessionLocked(cookieSID, remoteIP string) (*Session, bool) {
+	if cookieSID != "" {
+		if s, ok := m.sessions[cookieSID]; ok && s.State != SessionClosed {
+			return s, true
+		}
+	}
+	if mappedID, ok := m.byIP[remoteIP]; ok {
+		if s, ok := m.sessions[mappedID]; ok && s.State != SessionClosed {
+			return s, true
+		}
+	}
+	return nil, false
+}
+
 // ReapExpired closes sessions that exceeded timeout, requeueing interrupted in-flight tasks.
 func (m *SessionManager) ReapExpired(now time.Time, timeout time.Duration) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	type interruptedTask struct {
+		deviceKey string
+		task      *queue.Task
+	}
+	var interrupted []interruptedTask
+
 	m.mu.Lock()
-	var expired []*Session
+	expiredCount := 0
 	for id, s := range m.sessions {
 		if s.State == SessionClosed || now.Sub(s.LastActivity) > timeout {
-			expired = append(expired, s)
-			delete(m.sessions, id)
+			if s.ActiveTask != nil {
+				interrupted = append(interrupted, interruptedTask{deviceKey: s.DeviceKey, task: s.ActiveTask})
+			}
+			m.deleteSessionLocked(id)
+			expiredCount++
 		}
 	}
 	m.mu.Unlock()
 
-	for _, s := range expired {
-		if s.ActiveTask != nil {
-			requeued := m.opts.Queue.RequeueOrFail(s.ActiveTask.ID, string(device.ProvDisconnected), now)
-			if !s.ActiveTask.ReadOnly {
-				m.opts.Registry.SetProvisionStatus(s.DeviceKey, device.ProvDisconnected, "CPE timed out before completing RPC")
-			}
-			if m.opts.SessionLog != nil {
-				m.opts.SessionLog.Warn("Session timed out with in-flight task",
-					"device", s.DeviceKey, "task", s.ActiveTask.ID, "requeued", requeued)
-			}
+	for _, it := range interrupted {
+		requeued := m.opts.Queue.RequeueOrFail(it.task.ID, string(device.ProvDisconnected), now)
+		if !it.task.ReadOnly {
+			m.opts.Registry.SetProvisionStatus(it.deviceKey, device.ProvDisconnected, "CPE timed out before completing RPC")
+		}
+		if m.opts.SessionLog != nil {
+			m.opts.SessionLog.Warn("Session timed out with in-flight task",
+				"device", it.deviceKey, "task", it.task.ID, "requeued", requeued)
 		}
 	}
-	if len(expired) > 0 && m.opts.OnChange != nil {
+	if expiredCount > 0 && m.opts.OnChange != nil {
 		m.opts.OnChange()
 	}
 }
@@ -144,42 +177,47 @@ func (m *SessionManager) ReapExpired(now time.Time, timeout time.Duration) {
 func (m *SessionManager) HandleHTTP(r *http.Request, body []byte) (status int, setCookie string, respBody []byte) {
 	now := time.Now()
 	remoteIP := remoteHost(r.RemoteAddr)
-	sid := ""
+	cookieSID := ""
 	if c, err := r.Cookie("MiniACSSession"); err == nil && strings.TrimSpace(c.Value) != "" {
-		sid = strings.TrimSpace(c.Value)
-	}
-	if sid == "" {
-		sid = "ip-" + remoteIP
+		cookieSID = strings.TrimSpace(c.Value)
 	}
 
 	// Empty HTTP POST indicates the CPE has no more requests and is ready for ACS RPCs.
 	if len(strings.TrimSpace(string(body))) == 0 {
-		return m.handleEmptyPost(sid, remoteIP, r.RemoteAddr, now)
+		return m.handleEmptyPost(cookieSID, remoteIP, r.RemoteAddr, now)
 	}
 
 	env, err := ParseSOAP(body)
 	if err != nil {
-		m.opts.Inspector.Record(sid, "CPE -> ACS", http.StatusBadRequest, "MalformedXML", "", r.RemoteAddr, body)
+		logKey := cookieSID
+		if logKey == "" {
+			logKey = "ip-" + remoteIP
+		}
+		m.opts.Inspector.Record(logKey, "CPE -> ACS", http.StatusBadRequest, "MalformedXML", "", r.RemoteAddr, body)
 		if m.opts.CWMPLog != nil {
 			m.opts.CWMPLog.Warn("Invalid SOAP payload", "remote", r.RemoteAddr, "error", err)
 		}
 		fault := BuildFault(DefaultCWMPNS, "", "Client", "Malformed SOAP", 8003, err.Error())
-		m.opts.Inspector.Record(sid, "ACS -> CPE", http.StatusOK, "Fault", "", r.RemoteAddr, fault)
+		m.opts.Inspector.Record(logKey, "ACS -> CPE", http.StatusOK, "Fault", "", r.RemoteAddr, fault)
 		return http.StatusOK, "", fault
 	}
 
 	// Inform starts or resets a CPE session.
 	if env.Method == "Inform" && env.Inform != nil {
-		return m.handleInform(sid, remoteIP, r.RemoteAddr, env, body, now)
+		return m.handleInform(cookieSID, remoteIP, r.RemoteAddr, env, body, now)
 	}
 
 	m.mu.Lock()
-	sess, ok := m.sessions[sid]
-	if !ok || sess.State == SessionClosed {
+	sess, ok := m.resolveSessionLocked(cookieSID, remoteIP)
+	if !ok {
 		m.mu.Unlock()
-		m.opts.Inspector.Record(sid, "CPE -> ACS", http.StatusBadRequest, env.Method, env.HeaderID, r.RemoteAddr, body)
+		logKey := cookieSID
+		if logKey == "" {
+			logKey = "ip-" + remoteIP
+		}
+		m.opts.Inspector.Record(logKey, "CPE -> ACS", http.StatusBadRequest, env.Method, env.HeaderID, r.RemoteAddr, body)
 		fault := BuildFault(env.CWMPNS, env.HeaderID, "Client", "Session not initialized", 8002, "Inform required before RPCs")
-		m.opts.Inspector.Record(sid, "ACS -> CPE", http.StatusOK, "Fault", env.HeaderID, r.RemoteAddr, fault)
+		m.opts.Inspector.Record(logKey, "ACS -> CPE", http.StatusOK, "Fault", env.HeaderID, r.RemoteAddr, fault)
 		return http.StatusOK, "", fault
 	}
 	sess.LastActivity = now
@@ -189,7 +227,9 @@ func (m *SessionManager) HandleHTTP(r *http.Request, body []byte) (status int, s
 	if env.HoldRequests {
 		sess.HoldRequests = true
 	}
+	sid := sess.ID
 	devKey := sess.DeviceKey
+	cwmpNS := sess.CWMPNS
 	m.mu.Unlock()
 
 	m.opts.Inspector.Record(devKey, "CPE -> ACS", http.StatusOK, env.Method, env.HeaderID, r.RemoteAddr, body)
@@ -213,57 +253,64 @@ func (m *SessionManager) HandleHTTP(r *http.Request, body []byte) (status int, s
 	// CPE-initiated requests during session:
 	switch env.Method {
 	case "GetRPCMethods":
-		out := BuildGetRPCMethodsResponse(sess.CWMPNS, env.HeaderID, []string{"Inform", "GetRPCMethods", "TransferComplete"})
+		out := BuildGetRPCMethodsResponse(cwmpNS, env.HeaderID, []string{"Inform", "GetRPCMethods", "TransferComplete"})
 		m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusOK, "GetRPCMethodsResponse", env.HeaderID, r.RemoteAddr, out)
 		return http.StatusOK, "", out
 	case "TransferComplete":
-		out := BuildTransferCompleteResponse(sess.CWMPNS, env.HeaderID)
+		out := BuildTransferCompleteResponse(cwmpNS, env.HeaderID)
 		m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusOK, "TransferCompleteResponse", env.HeaderID, r.RemoteAddr, out)
 		return http.StatusOK, "", out
 	}
 
 	// Otherwise this is a response (or Fault) to an ACS-initiated RPC.
-	return m.advanceSession(sess, env, r.RemoteAddr, now)
+	return m.advanceSession(sid, env, r.RemoteAddr, now)
 }
 
-func (m *SessionManager) handleEmptyPost(sid, remoteIP, remoteAddr string, now time.Time) (int, string, []byte) {
+func (m *SessionManager) handleEmptyPost(cookieSID, remoteIP, remoteAddr string, now time.Time) (int, string, []byte) {
 	m.mu.Lock()
-	sess, ok := m.sessions[sid]
-	if !ok || sess.State == SessionClosed {
+	sess, ok := m.resolveSessionLocked(cookieSID, remoteIP)
+	if !ok {
 		m.mu.Unlock()
-		m.opts.Inspector.Record(sid, "CPE -> ACS", http.StatusNoContent, "(Empty POST - no session)", "", remoteAddr, nil)
+		logKey := cookieSID
+		if logKey == "" {
+			logKey = "ip-" + remoteIP
+		}
+		m.opts.Inspector.Record(logKey, "CPE -> ACS", http.StatusNoContent, "(Empty POST - no session)", "", remoteAddr, nil)
 		return http.StatusNoContent, "", nil
 	}
 	sess.LastActivity = now
 	sess.HoldRequests = false
+	sid := sess.ID
 	devKey := sess.DeviceKey
+	activeJob := sess.ActiveJob
+	activeTask := sess.ActiveTask
+	if activeJob != nil && activeTask != nil {
+		sess.ActiveJob = nil
+		sess.ActiveTask = nil
+		sess.State = SessionClosed
+		m.deleteSessionLocked(sid)
+	}
 	m.mu.Unlock()
 
 	m.opts.Inspector.Record(devKey, "CPE -> ACS", http.StatusOK, "(Empty POST)", "", remoteAddr, nil)
 
 	// If CPE sent an empty POST while we were awaiting a response to an RPC, treat as interrupted.
-	if sess.ActiveJob != nil && sess.ActiveTask != nil {
-		requeued := m.opts.Queue.RequeueOrFail(sess.ActiveTask.ID, string(device.ProvInterrupted), now)
-		if !sess.ActiveTask.ReadOnly {
+	if activeJob != nil && activeTask != nil {
+		requeued := m.opts.Queue.RequeueOrFail(activeTask.ID, string(device.ProvInterrupted), now)
+		if !activeTask.ReadOnly {
 			m.opts.Registry.SetProvisionStatus(devKey, device.ProvInterrupted, "CPE sent empty POST while RPC response was pending")
 		}
 		if m.opts.SessionLog != nil {
 			m.opts.SessionLog.Warn("Unexpected empty POST during active RPC", "device", devKey, "requeued", requeued)
 		}
-		m.mu.Lock()
-		sess.ActiveJob = nil
-		sess.ActiveTask = nil
-		sess.State = SessionClosed
-		delete(m.sessions, sid)
-		m.mu.Unlock()
 		m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusNoContent, "HTTP 204", "", remoteAddr, nil)
 		return http.StatusNoContent, "", nil
 	}
 
-	return m.advanceSession(sess, nil, remoteAddr, now)
+	return m.advanceSession(sid, nil, remoteAddr, now)
 }
 
-func (m *SessionManager) handleInform(sid, remoteIP, remoteAddr string, env *ParsedEnvelope, raw []byte, now time.Time) (int, string, []byte) {
+func (m *SessionManager) handleInform(cookieSID, remoteIP, remoteAddr string, env *ParsedEnvelope, raw []byte, now time.Time) (int, string, []byte) {
 	inf := env.Inform
 	devKey := device.MakeKey(inf.DeviceId.OUI, inf.DeviceId.ProductClass, inf.DeviceId.SerialNumber)
 	m.opts.Inspector.Record(devKey, "CPE -> ACS", http.StatusOK, "Inform", env.HeaderID, remoteAddr, raw)
@@ -292,22 +339,20 @@ func (m *SessionManager) handleInform(sid, remoteIP, remoteAddr string, env *Par
 	}
 
 	// Cancel/requeue any stale session for this same device that had an in-flight task.
+	var interruptedTasks []*queue.Task
 	m.mu.Lock()
 	for oldID, old := range m.sessions {
 		if old.DeviceKey == devKey && old.State != SessionClosed {
 			if old.ActiveTask != nil {
-				m.opts.Queue.RequeueOrFail(old.ActiveTask.ID, string(device.ProvInterrupted), now)
-				if !old.ActiveTask.ReadOnly {
-					m.opts.Registry.SetProvisionStatus(devKey, device.ProvInterrupted, "New Inform arrived before previous RPC finished")
-				}
+				interruptedTasks = append(interruptedTasks, old.ActiveTask)
 			}
-			delete(m.sessions, oldID)
+			m.deleteSessionLocked(oldID)
 		}
 	}
 
-	// Issue a dedicated cookie session ID if the CPE used the fallback IP key.
+	sid := cookieSID
 	newCookie := ""
-	if strings.HasPrefix(sid, "ip-") {
+	if sid == "" {
 		sid = newSessionID()
 		newCookie = fmt.Sprintf("MiniACSSession=%s; Path=/; HttpOnly", sid)
 	}
@@ -315,6 +360,7 @@ func (m *SessionManager) handleInform(sid, remoteIP, remoteAddr string, env *Par
 	sess := &Session{
 		ID:           sid,
 		DeviceKey:    devKey,
+		RemoteIP:     remoteIP,
 		RemoteAddr:   remoteIP,
 		CWMPNS:       env.CWMPNS,
 		CWMPVersion:  env.CWMPVersion,
@@ -324,7 +370,15 @@ func (m *SessionManager) handleInform(sid, remoteIP, remoteAddr string, env *Par
 		LastActivity: now,
 	}
 	m.sessions[sid] = sess
+	m.byIP[remoteIP] = sid
 	m.mu.Unlock()
+
+	for _, t := range interruptedTasks {
+		m.opts.Queue.RequeueOrFail(t.ID, string(device.ProvInterrupted), now)
+		if !t.ReadOnly {
+			m.opts.Registry.SetProvisionStatus(devKey, device.ProvInterrupted, "New Inform arrived before previous RPC finished")
+		}
+	}
 
 	events := make([]string, 0, len(inf.Event))
 	for _, ev := range inf.Event {
@@ -396,36 +450,50 @@ func (m *SessionManager) handleInform(sid, remoteIP, remoteAddr string, env *Par
 	return http.StatusOK, newCookie, resp
 }
 
-func (m *SessionManager) advanceSession(sess *Session, env *ParsedEnvelope, remoteAddr string, now time.Time) (int, string, []byte) {
+func (m *SessionManager) advanceSession(sid string, env *ParsedEnvelope, remoteAddr string, now time.Time) (int, string, []byte) {
+	m.mu.Lock()
+	sess, ok := m.sessions[sid]
+	if !ok || sess.State == SessionClosed {
+		m.mu.Unlock()
+		return http.StatusNoContent, "", nil
+	}
 	devKey := sess.DeviceKey
+	cwmpNS := sess.CWMPNS
+	hold := sess.HoldRequests
+	activeJob := sess.ActiveJob
+	activeTask := sess.ActiveTask
+	m.mu.Unlock()
 
-	if sess.ActiveJob != nil && sess.ActiveTask != nil {
+	if activeJob != nil && activeTask != nil {
 		msgID := m.nextMsgID()
-		out, method, done, outcome := sess.ActiveJob.Next(sess.CWMPNS, msgID, env)
+		out, method, done, outcome := activeJob.Next(cwmpNS, msgID, env)
 		if !done && len(out) > 0 {
 			m.mu.Lock()
-			sess.State = SessionAwaitResponse
-			sess.PendingMsgID = msgID
-			sess.LastActivity = now
+			if s, ok := m.sessions[sid]; ok {
+				s.State = SessionAwaitResponse
+				s.PendingMsgID = msgID
+				s.LastActivity = now
+			}
 			m.mu.Unlock()
 			m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusOK, method, msgID, remoteAddr, out)
 			return http.StatusOK, "", out
 		}
 
 		// Task finished (completed, failed, or requeue).
-		task := sess.ActiveTask
 		m.mu.Lock()
-		sess.ActiveJob = nil
-		sess.ActiveTask = nil
-		sess.State = SessionIdle
+		if s, ok := m.sessions[sid]; ok {
+			s.ActiveJob = nil
+			s.ActiveTask = nil
+			s.State = SessionIdle
+		}
 		m.mu.Unlock()
 
 		if outcome.Completed {
-			m.opts.Queue.Complete(task.ID, outcome.Result, outcome.DestVerified, now)
+			m.opts.Queue.Complete(activeTask.ID, outcome.Result, outcome.DestVerified, now)
 		} else if outcome.Requeue {
-			m.opts.Queue.RequeueOrFail(task.ID, outcome.Result, now)
+			m.opts.Queue.RequeueOrFail(activeTask.ID, outcome.Result, now)
 		} else {
-			m.opts.Queue.Fail(task.ID, outcome.Result, now)
+			m.opts.Queue.Fail(activeTask.ID, outcome.Result, now)
 		}
 		if outcome.ProvStatus != "" {
 			m.opts.Registry.SetProvisionStatus(devKey, outcome.ProvStatus, outcome.ProvNote)
@@ -435,8 +503,7 @@ func (m *SessionManager) advanceSession(sess *Session, env *ParsedEnvelope, remo
 		}
 	}
 
-	if sess.HoldRequests {
-		// CPE asked ACS to hold requests; wait for next empty POST.
+	if hold {
 		return http.StatusNoContent, "", nil
 	}
 
@@ -448,8 +515,10 @@ func (m *SessionManager) advanceSession(sess *Session, env *ParsedEnvelope, remo
 	nextTask := m.opts.Queue.NextDeliverable(devKey, mode, now)
 	if nextTask == nil {
 		m.mu.Lock()
-		sess.State = SessionClosed
-		delete(m.sessions, sess.ID)
+		if s, ok := m.sessions[sid]; ok {
+			s.State = SessionClosed
+			m.deleteSessionLocked(sid)
+		}
 		m.mu.Unlock()
 		m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusNoContent, "HTTP 204", "", remoteAddr, nil)
 		return http.StatusNoContent, "", nil
@@ -466,14 +535,16 @@ func (m *SessionManager) advanceSession(sess *Session, env *ParsedEnvelope, remo
 	if job == nil {
 		m.opts.Queue.Fail(nextTask.ID, "No job handler available", now)
 		m.mu.Lock()
-		sess.State = SessionClosed
-		delete(m.sessions, sess.ID)
+		if s, ok := m.sessions[sid]; ok {
+			s.State = SessionClosed
+			m.deleteSessionLocked(sid)
+		}
 		m.mu.Unlock()
 		return http.StatusNoContent, "", nil
 	}
 
 	msgID := m.nextMsgID()
-	out, method, done, outcome := job.Next(sess.CWMPNS, msgID, nil)
+	out, method, done, outcome := job.Next(cwmpNS, msgID, nil)
 	if done {
 		if outcome.Completed {
 			m.opts.Queue.Complete(nextTask.ID, outcome.Result, outcome.DestVerified, now)
@@ -484,18 +555,22 @@ func (m *SessionManager) advanceSession(sess *Session, env *ParsedEnvelope, remo
 			m.opts.Registry.SetProvisionStatus(devKey, outcome.ProvStatus, outcome.ProvNote)
 		}
 		m.mu.Lock()
-		sess.State = SessionClosed
-		delete(m.sessions, sess.ID)
+		if s, ok := m.sessions[sid]; ok {
+			s.State = SessionClosed
+			m.deleteSessionLocked(sid)
+		}
 		m.mu.Unlock()
 		return http.StatusNoContent, "", nil
 	}
 
 	m.mu.Lock()
-	sess.ActiveTask = nextTask
-	sess.ActiveJob = job
-	sess.State = SessionAwaitResponse
-	sess.PendingMsgID = msgID
-	sess.LastActivity = now
+	if s, ok := m.sessions[sid]; ok {
+		s.ActiveTask = nextTask
+		s.ActiveJob = job
+		s.State = SessionAwaitResponse
+		s.PendingMsgID = msgID
+		s.LastActivity = now
+	}
 	m.mu.Unlock()
 
 	m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusOK, method, msgID, remoteAddr, out)

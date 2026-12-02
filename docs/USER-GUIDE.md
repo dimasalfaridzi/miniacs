@@ -3,7 +3,7 @@
 ## 1. Quick Start
 
 1. Launch `dist\MiniACS.exe` (or `dist\MiniACS-debug.exe -debug` for console log output).
-   - **OpenGL Requirement**: MiniACS's Fyne v2 UI requires OpenGL 2.0+. Over a standard Windows Remote Desktop (`RDP`) session using `Microsoft Remote Display Adapter` (OpenGL 1.1), window creation fails with `WGL: The driver does not appear to support OpenGL`. Run MiniACS on a local console session with hardware graphics, enable the Windows policy *"Use hardware graphics adapters for all Remote Desktop Services sessions"*, or place a compatible Mesa3D software `opengl32.dll` next to `MiniACS.exe`.
+   - **RDP / Software OpenGL Support**: `dist\` includes Mesa3D 26.3.1 x64 (`opengl32.dll`, `libgallium_wgl.dll`, `dxil.dll`; see `dist\MESA3D-NOTICE.txt`) so MiniACS opens cleanly over Windows Remote Desktop (`Microsoft Remote Display Adapter`) as well as local GPU sessions. Remove those three DLLs if you prefer hardware GPU OpenGL only.
 2. Open the **Network** tab:
    - Select your dedicated isolated Ethernet adapter (for example, a USB-to-Ethernet lab NIC connected directly to the test CPE) or `Loopback (test mode)` for local simulator testing.
    - Verify the **Isolation Check** reports `OK`. Isolated interfaces must not carry a default gateway and must not overlap any production/Wi-Fi subnet.

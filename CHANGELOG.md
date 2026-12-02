@@ -3,7 +3,7 @@
 ## [1.0.0] - 2026-12-02
 
 ### Added
-- Packaging pipeline (`scripts/build.ps1`, `versioninfo.json`, `assets/MiniACS.exe.manifest`, `tools/genicon`) producing static standalone `dist\MiniACS.exe` and `dist\MiniACS-debug.exe`.
+- Packaging pipeline (`scripts/build.ps1`, `scripts/fetch-mesa.ps1`, `versioninfo.json`, `assets/MiniACS.exe.manifest`, `tools/genicon`) producing static standalone `dist\MiniACS.exe` and `dist\MiniACS-debug.exe`, with optional `-IncludeMesa` bundling of Mesa3D 26.3.1 (`opengl32.dll`, `libgallium_wgl.dll`, `dxil.dll`) for Windows Remote Desktop OpenGL 2.0+ compatibility.
 - Complete integration suite (`tests/integration`, including external `cpesim` end-to-end `Controller` test) and synthetic TR-069 CPE simulator (`tests/simulator`, `cmd/cpesim`).
 - Updated `scripts/check-env.ps1` with `-H windowsgui` GUI window check and `-AllowHeadlessRDP` handling for RDP OpenGL 1.1 sessions.
 - Full documentation set (`README.md`, `CHANGELOG.md`, `docs/ENVIRONMENT.md`, `docs/ARCHITECTURE.md`, `docs/PROTOCOL.md`, `docs/SECURITY.md`, `docs/USER-GUIDE.md`).

@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$Version = '1.0.0',
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$IncludeMesa
 )
 
 $ErrorActionPreference = 'Stop'
@@ -82,11 +83,24 @@ try {
         throw ("Non-system DLL dependencies found in dist\MiniACS.exe: {0}" -f ($bad -join ', '))
     }
 
+    if ($IncludeMesa) {
+        & (Join-Path $PSScriptRoot 'fetch-mesa.ps1') -OutDir 'dist'
+        if ($LASTEXITCODE -ne 0) {
+            throw "fetch-mesa.ps1 failed with exit code $LASTEXITCODE"
+        }
+    }
+
     Write-Host '=== Writing dist\SHA256SUMS.txt ==='
     $hashes = @()
-    foreach ($exe in @('dist\MiniACS.exe', 'dist\MiniACS-debug.exe')) {
-        $h = Get-FileHash -LiteralPath $exe -Algorithm SHA256
-        $hashes += ("{0}  {1}" -f $h.Hash.ToLowerInvariant(), (Split-Path -Leaf $exe))
+    $sumTargets = @('dist\MiniACS.exe', 'dist\MiniACS-debug.exe')
+    foreach ($optDll in @('dist\opengl32.dll', 'dist\libgallium_wgl.dll', 'dist\dxil.dll')) {
+        if (Test-Path -LiteralPath $optDll) {
+            $sumTargets += $optDll
+        }
+    }
+    foreach ($file in $sumTargets) {
+        $h = Get-FileHash -LiteralPath $file -Algorithm SHA256
+        $hashes += ("{0}  {1}" -f $h.Hash.ToLowerInvariant(), (Split-Path -Leaf $file))
     }
     Set-Content -LiteralPath 'dist\SHA256SUMS.txt' -Value $hashes -Encoding Ascii
 

@@ -1,0 +1,462 @@
+package config
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"miniacs/internal/security"
+)
+
+// OperatingMode controls whether MiniACS performs read-only monitoring or allows
+// approved configuration changes. Mode is runtime-only and always initializes to Monitor.
+type OperatingMode string
+
+const (
+	ModeMonitor      OperatingMode = "monitor"
+	ModeProvisioning OperatingMode = "provisioning"
+)
+
+const LoopbackAdapterName = "Loopback (test mode)"
+
+// Config holds persistent application configuration.
+type Config struct {
+	Network  NetworkConfig   `json:"network"`
+	DHCP     DHCPConfig      `json:"dhcp"`
+	DNS      DNSConfig       `json:"dns"`
+	ACS      ACSConfig       `json:"acs"`
+	Queue    QueueConfig     `json:"queue"`
+	GUI      GUIConfig       `json:"gui"`
+	Logging  LoggingConfig   `json:"logging"`
+	Profiles []ProfileConfig `json:"profiles"`
+}
+
+type NetworkConfig struct {
+	AdapterName         string `json:"adapter_name"`
+	AdapterGUID         string `json:"adapter_guid"`
+	LocalIP             string `json:"local_ip"`
+	SubnetMask          string `json:"subnet_mask"`
+	ConfigureAdapter    bool   `json:"configure_adapter"`
+	CreateFirewallRules bool   `json:"create_firewall_rules"`
+}
+
+type DHCPConfig struct {
+	Enabled            bool   `json:"enabled"`
+	PoolStart          string `json:"pool_start"`
+	PoolEnd            string `json:"pool_end"`
+	LeaseSeconds       int    `json:"lease_seconds"`
+	DomainName         string `json:"domain_name"`
+	AdvertiseRouter    bool   `json:"advertise_router"`
+	ACSDiscovery       bool   `json:"acs_discovery"`
+	ACSDiscoveryAlways bool   `json:"acs_discovery_always"`
+	UseDirectedBcast   bool   `json:"use_directed_broadcast"`
+}
+
+type DNSRecord struct {
+	Hostname string `json:"hostname"`
+	IP       string `json:"ip"`
+	TTL      uint32 `json:"ttl"`
+}
+
+type DNSConfig struct {
+	Enabled        bool        `json:"enabled"`
+	Port           int         `json:"port"`
+	ACSHostname    string      `json:"acs_hostname"`
+	DefaultTTL     uint32      `json:"default_ttl"`
+	DiagnosticMode bool        `json:"diagnostic_mode"`
+	RefuseUnknown  bool        `json:"refuse_unknown"`
+	Records        []DNSRecord `json:"records"`
+}
+
+type ACSConfig struct {
+	Enabled                  bool     `json:"enabled"`
+	Port                     int      `json:"port"`
+	Path                     string   `json:"path"`
+	SessionTimeoutSec        int      `json:"session_timeout_sec"`
+	MaxBodyBytes             int64    `json:"max_body_bytes"`
+	AutoReadManagementServer bool     `json:"auto_read_management_server"`
+	AllowListEnabled         bool     `json:"allow_list_enabled"`
+	AllowListSerials         []string `json:"allow_list_serials"`
+}
+
+type QueueConfig struct {
+	ExpirationMinutes int `json:"expiration_minutes"`
+	MaxRetries        int `json:"max_retries"`
+}
+
+type GUIConfig struct {
+	Theme        string `json:"theme"`
+	WindowWidth  int    `json:"window_width"`
+	WindowHeight int    `json:"window_height"`
+}
+
+type LoggingConfig struct {
+	Level       string `json:"level"`
+	FileLogging bool   `json:"file_logging"`
+	LogDir      string `json:"log_dir"`
+}
+
+// ProfileConfig defines a destination ACS configuration template.
+// Plaintext passwords are never marshaled to JSON; only DPAPI ciphertext is stored.
+type ProfileConfig struct {
+	ID                     string `json:"id"`
+	Name                   string `json:"name"`
+	ACSURL                 string `json:"acs_url"`
+	Username               string `json:"username"`
+	PasswordDPAPI          string `json:"password_dpapi,omitempty"`
+	passwordPlain          string `json:"-"`
+	SetPeriodicInform      bool   `json:"set_periodic_inform"`
+	PeriodicInformEnable   bool   `json:"periodic_inform_enable"`
+	PeriodicInformInterval uint32 `json:"periodic_inform_interval"`
+	Notes                  string `json:"notes"`
+}
+
+// SetPassword stores plaintext in memory and encrypts it with Windows DPAPI for persistence.
+func (p *ProfileConfig) SetPassword(plain string) error {
+	p.passwordPlain = plain
+	if plain == "" {
+		p.PasswordDPAPI = ""
+		return nil
+	}
+	security.RegisterSecret(plain)
+	enc, err := security.ProtectString(plain)
+	if err != nil {
+		return err
+	}
+	p.PasswordDPAPI = enc
+	return nil
+}
+
+// GetPassword returns the decrypted password, unprotecting from PasswordDPAPI if needed.
+func (p *ProfileConfig) GetPassword() (string, error) {
+	if p.passwordPlain != "" {
+		return p.passwordPlain, nil
+	}
+	if p.PasswordDPAPI == "" {
+		return "", nil
+	}
+	plain, err := security.UnprotectString(p.PasswordDPAPI)
+	if err != nil {
+		return "", err
+	}
+	p.passwordPlain = plain
+	if plain != "" {
+		security.RegisterSecret(plain)
+	}
+	return plain, nil
+}
+
+// Default returns a Config populated with MiniACS's isolated lab defaults.
+func Default() Config {
+	return Config{
+		Network: NetworkConfig{
+			LocalIP:             "192.168.77.1",
+			SubnetMask:          "255.255.255.0",
+			ConfigureAdapter:    false,
+			CreateFirewallRules: false,
+		},
+		DHCP: DHCPConfig{
+			Enabled:            true,
+			PoolStart:          "192.168.77.100",
+			PoolEnd:            "192.168.77.200",
+			LeaseSeconds:       300,
+			DomainName:         "miniacs.lab",
+			AdvertiseRouter:    false,
+			ACSDiscovery:       true,
+			ACSDiscoveryAlways: false,
+		},
+		DNS: DNSConfig{
+			Enabled:        true,
+			Port:           53,
+			ACSHostname:    "acs.miniacs.lab",
+			DefaultTTL:     60,
+			DiagnosticMode: true,
+		},
+		ACS: ACSConfig{
+			Enabled:                  true,
+			Port:                     7547,
+			Path:                     "/",
+			SessionTimeoutSec:        30,
+			MaxBodyBytes:             1 << 20, // 1 MiB
+			AutoReadManagementServer: true,
+			AllowListEnabled:         false,
+		},
+		Queue: QueueConfig{
+			ExpirationMinutes: 60,
+			MaxRetries:        3,
+		},
+		GUI: GUIConfig{
+			Theme:        "system",
+			WindowWidth:  1200,
+			WindowHeight: 800,
+		},
+		Logging: LoggingConfig{
+			Level:       "INFO",
+			FileLogging: false,
+		},
+		Profiles: []ProfileConfig{
+			{
+				ID:                     "example-lab",
+				Name:                   "Example Target ACS",
+				ACSURL:                 "http://acs.example.local:7547/",
+				Username:               "lab-cpe",
+				SetPeriodicInform:      true,
+				PeriodicInformEnable:   true,
+				PeriodicInformInterval: 300,
+				Notes:                  "Template profile — replace URL and credentials before provisioning.",
+			},
+		},
+	}
+}
+
+// DefaultPath returns %APPDATA%\MiniACS\config.json on Windows.
+func DefaultPath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve user config dir: %w", err)
+	}
+	return filepath.Join(dir, "MiniACS", "config.json"), nil
+}
+
+// Load reads JSON configuration from path, returning Default() if the file does not exist.
+func Load(path string) (Config, error) {
+	cfg := Default()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return cfg, nil
+		}
+		return cfg, fmt.Errorf("read config %s: %w", path, err)
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return cfg, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	for i := range cfg.Profiles {
+		_, _ = cfg.Profiles[i].GetPassword()
+	}
+	return cfg, nil
+}
+
+// Save atomically writes cfg as indented JSON to path.
+func Save(path string, cfg Config) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	data = append(data, '\n')
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), "config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp config: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("rename config: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+// ACSURL returns the local MiniACS CWMP endpoint URL advertised to CPEs.
+func (c Config) ACSURL() string {
+	host := strings.TrimSpace(c.DNS.ACSHostname)
+	if !c.DNS.Enabled || host == "" {
+		host = c.EffectiveBindIP()
+	}
+	p := c.ACS.Path
+	if p == "" || !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return fmt.Sprintf("http://%s:%d%s", host, c.ACS.Port, p)
+}
+
+// EffectiveBindIP returns 127.0.0.1 when Loopback test mode is selected, otherwise LocalIP.
+func (c Config) EffectiveBindIP() string {
+	if c.Network.AdapterName == LoopbackAdapterName {
+		return "127.0.0.1"
+	}
+	return strings.TrimSpace(c.Network.LocalIP)
+}
+
+var hostnameRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.?$`)
+
+// Validate checks all configuration fields before saving or starting services.
+func (c Config) Validate() error {
+	var errs []string
+
+	localIP, err := parseIPv4(c.Network.LocalIP)
+	if err != nil {
+		errs = append(errs, fmt.Sprintf("invalid local IP %q", c.Network.LocalIP))
+	}
+	prefixLen, maskOK := ParseSubnetMask(c.Network.SubnetMask)
+	if !maskOK || prefixLen < 8 || prefixLen > 30 {
+		errs = append(errs, fmt.Sprintf("invalid or unsupported subnet mask %q (must be contiguous /8../30)", c.Network.SubnetMask))
+	}
+
+	if err == nil && maskOK && prefixLen <= 30 {
+		prefix := netip.PrefixFrom(localIP, prefixLen).Masked()
+		netAddr := ipToUint32(prefix.Addr())
+		bcastAddr := netAddr | (^maskBits(prefixLen))
+		localU := ipToUint32(localIP)
+		if localU == netAddr || localU == bcastAddr {
+			errs = append(errs, "local IP cannot be the network or broadcast address")
+		}
+
+		if c.DHCP.Enabled {
+			startIP, errS := parseIPv4(c.DHCP.PoolStart)
+			endIP, errE := parseIPv4(c.DHCP.PoolEnd)
+			if errS != nil {
+				errs = append(errs, fmt.Sprintf("invalid DHCP pool start %q", c.DHCP.PoolStart))
+			}
+			if errE != nil {
+				errs = append(errs, fmt.Sprintf("invalid DHCP pool end %q", c.DHCP.PoolEnd))
+			}
+			if errS == nil && errE == nil {
+				sU := ipToUint32(startIP)
+				eU := ipToUint32(endIP)
+				if sU > eU {
+					errs = append(errs, "DHCP pool start must be <= pool end")
+				}
+				if !prefix.Contains(startIP) || !prefix.Contains(endIP) {
+					errs = append(errs, "DHCP pool must fall within the configured subnet")
+				}
+				if sU <= netAddr || eU >= bcastAddr {
+					errs = append(errs, "DHCP pool cannot include network or broadcast address")
+				}
+				if localU >= sU && localU <= eU {
+					errs = append(errs, "local IP must not be inside the DHCP pool range")
+				}
+			}
+		}
+	}
+
+	if c.DHCP.LeaseSeconds < 60 || c.DHCP.LeaseSeconds > 86400 {
+		errs = append(errs, "DHCP lease duration must be between 60 and 86400 seconds")
+	}
+
+	if c.DNS.Port < 1 || c.DNS.Port > 65535 {
+		errs = append(errs, "DNS port must be between 1 and 65535")
+	}
+	if strings.TrimSpace(c.DNS.ACSHostname) == "" || !hostnameRe.MatchString(strings.TrimSpace(c.DNS.ACSHostname)) {
+		errs = append(errs, fmt.Sprintf("invalid DNS ACS hostname %q", c.DNS.ACSHostname))
+	}
+	for i, rec := range c.DNS.Records {
+		if !hostnameRe.MatchString(strings.TrimSpace(rec.Hostname)) {
+			errs = append(errs, fmt.Sprintf("DNS record %d has invalid hostname %q", i+1, rec.Hostname))
+		}
+		if _, err := parseIPv4(rec.IP); err != nil {
+			errs = append(errs, fmt.Sprintf("DNS record %d has invalid IPv4 %q", i+1, rec.IP))
+		}
+	}
+
+	if c.ACS.Port < 1 || c.ACS.Port > 65535 {
+		errs = append(errs, "ACS port must be between 1 and 65535")
+	}
+	if !strings.HasPrefix(c.ACS.Path, "/") {
+		errs = append(errs, "ACS path must start with '/'")
+	}
+	if c.ACS.SessionTimeoutSec < 5 || c.ACS.SessionTimeoutSec > 600 {
+		errs = append(errs, "ACS session timeout must be between 5 and 600 seconds")
+	}
+	if c.ACS.MaxBodyBytes < 4096 || c.ACS.MaxBodyBytes > 16<<20 {
+		errs = append(errs, "ACS max body bytes must be between 4096 and 16 MiB")
+	}
+	if c.Queue.ExpirationMinutes < 1 || c.Queue.ExpirationMinutes > 10080 {
+		errs = append(errs, "queue expiration must be between 1 and 10080 minutes")
+	}
+	if c.Queue.MaxRetries < 0 || c.Queue.MaxRetries > 20 {
+		errs = append(errs, "queue max retries must be between 0 and 20")
+	}
+
+	for i, prof := range c.Profiles {
+		if strings.TrimSpace(prof.Name) == "" {
+			errs = append(errs, fmt.Sprintf("profile %d name cannot be empty", i+1))
+		}
+		u, err := url.Parse(strings.TrimSpace(prof.ACSURL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Sprintf("profile %q must have a valid http:// or https:// ACS URL", prof.Name))
+		}
+	}
+
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// ParseSubnetMask parses a dotted-decimal IPv4 subnet mask and verifies it is contiguous.
+func ParseSubnetMask(s string) (int, bool) {
+	ip, err := parseIPv4(s)
+	if err != nil {
+		return 0, false
+	}
+	m := ipToUint32(ip)
+	if m == 0 {
+		return 0, true
+	}
+	// Contiguous 1-bits followed by 0-bits iff bitwise inverted + 1 is a power of two.
+	inv := ^m
+	if inv&(inv+1) != 0 {
+		return 0, false
+	}
+	ones := 0
+	for i := 31; i >= 0; i-- {
+		if (m & (1 << i)) != 0 {
+			ones++
+		} else {
+			break
+		}
+	}
+	return ones, true
+}
+
+func parseIPv4(s string) (netip.Addr, error) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(s))
+	if err != nil || !addr.Is4() {
+		return netip.Addr{}, fmt.Errorf("not an IPv4 address: %q", s)
+	}
+	return addr, nil
+}
+
+func ipToUint32(a netip.Addr) uint32 {
+	b := a.As4()
+	return binary.BigEndian.Uint32(b[:])
+}
+
+func maskBits(prefixLen int) uint32 {
+	if prefixLen <= 0 {
+		return 0
+	}
+	if prefixLen >= 32 {
+		return 0xFFFFFFFF
+	}
+	return ^uint32(0) << (32 - prefixLen)
+}

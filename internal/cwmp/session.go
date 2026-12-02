@@ -1,0 +1,562 @@
+package cwmp
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"miniacs/internal/config"
+	"miniacs/internal/device"
+	"miniacs/internal/queue"
+)
+
+// SessionState tracks a CPE's CWMP HTTP session progression.
+type SessionState string
+
+const (
+	SessionAwaitInform   SessionState = "AwaitInform"
+	SessionIdle          SessionState = "Idle"
+	SessionAwaitResponse SessionState = "AwaitResponse"
+	SessionClosed        SessionState = "Closed"
+)
+
+// TaskOutcome describes the completion status returned by an ActiveJob step.
+type TaskOutcome struct {
+	Completed    bool
+	Requeue      bool
+	Result       string
+	ProvStatus   device.ProvisionStatus
+	ProvNote     string
+	DestVerified bool
+}
+
+// ActiveJob drives multi-step RPC sequences within a CWMP session.
+type ActiveJob interface {
+	Next(cwmpNS, msgID string, resp *ParsedEnvelope) (outbound []byte, method string, done bool, outcome TaskOutcome)
+}
+
+// JobFactory creates an ActiveJob for a queued task.
+type JobFactory func(task *queue.Task, dev device.Device) ActiveJob
+
+// Session holds per-CPE CWMP session state.
+type Session struct {
+	ID           string
+	DeviceKey    string
+	RemoteAddr   string
+	CWMPNS       string
+	CWMPVersion  string
+	State        SessionState
+	HoldRequests bool
+	ActiveTask   *queue.Task
+	ActiveJob    ActiveJob
+	PendingMsgID string
+	CreatedAt    time.Time
+	LastActivity time.Time
+}
+
+// SessionOptions configures the SessionManager.
+type SessionOptions struct {
+	Registry       *device.Registry
+	Queue          *queue.Queue
+	Inspector      *Inspector
+	JobFactory     JobFactory
+	GetMode        func() config.OperatingMode
+	GetACSConfig   func() config.ACSConfig
+	GetQueueConfig func() config.QueueConfig
+	SessionLog     *slog.Logger
+	CWMPLog        *slog.Logger
+	SecurityLog    *slog.Logger
+	OnChange       func()
+}
+
+// SessionManager coordinates concurrent CWMP CPE sessions, device registration, and task dispatch.
+type SessionManager struct {
+	mu       sync.Mutex
+	opts     SessionOptions
+	sessions map[string]*Session
+	msgSeq   atomic.Uint64
+}
+
+// NewSessionManager creates a SessionManager.
+func NewSessionManager(opts SessionOptions) *SessionManager {
+	if opts.Inspector == nil {
+		opts.Inspector = NewInspector(2000)
+	}
+	return &SessionManager{
+		opts:     opts,
+		sessions: make(map[string]*Session),
+	}
+}
+
+// ActiveCount returns the number of non-closed sessions.
+func (m *SessionManager) ActiveCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, s := range m.sessions {
+		if s.State != SessionClosed {
+			n++
+		}
+	}
+	return n
+}
+
+// ReapExpired closes sessions that exceeded timeout, requeueing interrupted in-flight tasks.
+func (m *SessionManager) ReapExpired(now time.Time, timeout time.Duration) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	m.mu.Lock()
+	var expired []*Session
+	for id, s := range m.sessions {
+		if s.State == SessionClosed || now.Sub(s.LastActivity) > timeout {
+			expired = append(expired, s)
+			delete(m.sessions, id)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, s := range expired {
+		if s.ActiveTask != nil {
+			requeued := m.opts.Queue.RequeueOrFail(s.ActiveTask.ID, string(device.ProvDisconnected), now)
+			if !s.ActiveTask.ReadOnly {
+				m.opts.Registry.SetProvisionStatus(s.DeviceKey, device.ProvDisconnected, "CPE timed out before completing RPC")
+			}
+			if m.opts.SessionLog != nil {
+				m.opts.SessionLog.Warn("Session timed out with in-flight task",
+					"device", s.DeviceKey, "task", s.ActiveTask.ID, "requeued", requeued)
+			}
+		}
+	}
+	if len(expired) > 0 && m.opts.OnChange != nil {
+		m.opts.OnChange()
+	}
+}
+
+// HandleHTTP processes one CWMP HTTP POST exchange and returns HTTP status, optional cookie, and XML body.
+func (m *SessionManager) HandleHTTP(r *http.Request, body []byte) (status int, setCookie string, respBody []byte) {
+	now := time.Now()
+	remoteIP := remoteHost(r.RemoteAddr)
+	sid := ""
+	if c, err := r.Cookie("MiniACSSession"); err == nil && strings.TrimSpace(c.Value) != "" {
+		sid = strings.TrimSpace(c.Value)
+	}
+	if sid == "" {
+		sid = "ip-" + remoteIP
+	}
+
+	// Empty HTTP POST indicates the CPE has no more requests and is ready for ACS RPCs.
+	if len(strings.TrimSpace(string(body))) == 0 {
+		return m.handleEmptyPost(sid, remoteIP, r.RemoteAddr, now)
+	}
+
+	env, err := ParseSOAP(body)
+	if err != nil {
+		m.opts.Inspector.Record(sid, "CPE -> ACS", http.StatusBadRequest, "MalformedXML", "", r.RemoteAddr, body)
+		if m.opts.CWMPLog != nil {
+			m.opts.CWMPLog.Warn("Invalid SOAP payload", "remote", r.RemoteAddr, "error", err)
+		}
+		fault := BuildFault(DefaultCWMPNS, "", "Client", "Malformed SOAP", 8003, err.Error())
+		m.opts.Inspector.Record(sid, "ACS -> CPE", http.StatusOK, "Fault", "", r.RemoteAddr, fault)
+		return http.StatusOK, "", fault
+	}
+
+	// Inform starts or resets a CPE session.
+	if env.Method == "Inform" && env.Inform != nil {
+		return m.handleInform(sid, remoteIP, r.RemoteAddr, env, body, now)
+	}
+
+	m.mu.Lock()
+	sess, ok := m.sessions[sid]
+	if !ok || sess.State == SessionClosed {
+		m.mu.Unlock()
+		m.opts.Inspector.Record(sid, "CPE -> ACS", http.StatusBadRequest, env.Method, env.HeaderID, r.RemoteAddr, body)
+		fault := BuildFault(env.CWMPNS, env.HeaderID, "Client", "Session not initialized", 8002, "Inform required before RPCs")
+		m.opts.Inspector.Record(sid, "ACS -> CPE", http.StatusOK, "Fault", env.HeaderID, r.RemoteAddr, fault)
+		return http.StatusOK, "", fault
+	}
+	sess.LastActivity = now
+	if env.CWMPNS != "" {
+		sess.CWMPNS = env.CWMPNS
+	}
+	if env.HoldRequests {
+		sess.HoldRequests = true
+	}
+	devKey := sess.DeviceKey
+	m.mu.Unlock()
+
+	m.opts.Inspector.Record(devKey, "CPE -> ACS", http.StatusOK, env.Method, env.HeaderID, r.RemoteAddr, body)
+
+	// Ingest any read-only parameter/writability info learned from responses.
+	if env.GetParameterNamesResp != nil {
+		metas := make([]device.ParamMeta, 0, len(env.GetParameterNamesResp.ParameterList))
+		for _, p := range env.GetParameterNamesResp.ParameterList {
+			metas = append(metas, device.ParamMeta{Name: p.Name, Writable: p.Writable()})
+		}
+		m.opts.Registry.UpdateWritable(devKey, metas, now)
+	}
+	if env.GetParameterValuesResp != nil {
+		updates := make([]device.ParamUpdate, 0, len(env.GetParameterValuesResp.ParameterList))
+		for _, p := range env.GetParameterValuesResp.ParameterList {
+			updates = append(updates, device.ParamUpdate{Name: p.Name, Value: p.Value})
+		}
+		m.opts.Registry.UpdateParams(devKey, updates, now)
+	}
+
+	// CPE-initiated requests during session:
+	switch env.Method {
+	case "GetRPCMethods":
+		out := BuildGetRPCMethodsResponse(sess.CWMPNS, env.HeaderID, []string{"Inform", "GetRPCMethods", "TransferComplete"})
+		m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusOK, "GetRPCMethodsResponse", env.HeaderID, r.RemoteAddr, out)
+		return http.StatusOK, "", out
+	case "TransferComplete":
+		out := BuildTransferCompleteResponse(sess.CWMPNS, env.HeaderID)
+		m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusOK, "TransferCompleteResponse", env.HeaderID, r.RemoteAddr, out)
+		return http.StatusOK, "", out
+	}
+
+	// Otherwise this is a response (or Fault) to an ACS-initiated RPC.
+	return m.advanceSession(sess, env, r.RemoteAddr, now)
+}
+
+func (m *SessionManager) handleEmptyPost(sid, remoteIP, remoteAddr string, now time.Time) (int, string, []byte) {
+	m.mu.Lock()
+	sess, ok := m.sessions[sid]
+	if !ok || sess.State == SessionClosed {
+		m.mu.Unlock()
+		m.opts.Inspector.Record(sid, "CPE -> ACS", http.StatusNoContent, "(Empty POST - no session)", "", remoteAddr, nil)
+		return http.StatusNoContent, "", nil
+	}
+	sess.LastActivity = now
+	sess.HoldRequests = false
+	devKey := sess.DeviceKey
+	m.mu.Unlock()
+
+	m.opts.Inspector.Record(devKey, "CPE -> ACS", http.StatusOK, "(Empty POST)", "", remoteAddr, nil)
+
+	// If CPE sent an empty POST while we were awaiting a response to an RPC, treat as interrupted.
+	if sess.ActiveJob != nil && sess.ActiveTask != nil {
+		requeued := m.opts.Queue.RequeueOrFail(sess.ActiveTask.ID, string(device.ProvInterrupted), now)
+		if !sess.ActiveTask.ReadOnly {
+			m.opts.Registry.SetProvisionStatus(devKey, device.ProvInterrupted, "CPE sent empty POST while RPC response was pending")
+		}
+		if m.opts.SessionLog != nil {
+			m.opts.SessionLog.Warn("Unexpected empty POST during active RPC", "device", devKey, "requeued", requeued)
+		}
+		m.mu.Lock()
+		sess.ActiveJob = nil
+		sess.ActiveTask = nil
+		sess.State = SessionClosed
+		delete(m.sessions, sid)
+		m.mu.Unlock()
+		m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusNoContent, "HTTP 204", "", remoteAddr, nil)
+		return http.StatusNoContent, "", nil
+	}
+
+	return m.advanceSession(sess, nil, remoteAddr, now)
+}
+
+func (m *SessionManager) handleInform(sid, remoteIP, remoteAddr string, env *ParsedEnvelope, raw []byte, now time.Time) (int, string, []byte) {
+	inf := env.Inform
+	devKey := device.MakeKey(inf.DeviceId.OUI, inf.DeviceId.ProductClass, inf.DeviceId.SerialNumber)
+	m.opts.Inspector.Record(devKey, "CPE -> ACS", http.StatusOK, "Inform", env.HeaderID, remoteAddr, raw)
+
+	acsCfg := config.ACSConfig{AutoReadManagementServer: true}
+	if m.opts.GetACSConfig != nil {
+		acsCfg = m.opts.GetACSConfig()
+	}
+
+	// Enforce optional serial allow-list before registering or answering.
+	if acsCfg.AllowListEnabled {
+		allowed := false
+		for _, s := range acsCfg.AllowListSerials {
+			if strings.EqualFold(strings.TrimSpace(s), strings.TrimSpace(inf.DeviceId.SerialNumber)) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			if m.opts.SecurityLog != nil {
+				m.opts.SecurityLog.Warn("Rejected unlisted CPE Inform", "serial", inf.DeviceId.SerialNumber, "ip", remoteIP)
+			}
+			m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusForbidden, "HTTP 403 Forbidden", env.HeaderID, remoteAddr, nil)
+			return http.StatusForbidden, "", nil
+		}
+	}
+
+	// Cancel/requeue any stale session for this same device that had an in-flight task.
+	m.mu.Lock()
+	for oldID, old := range m.sessions {
+		if old.DeviceKey == devKey && old.State != SessionClosed {
+			if old.ActiveTask != nil {
+				m.opts.Queue.RequeueOrFail(old.ActiveTask.ID, string(device.ProvInterrupted), now)
+				if !old.ActiveTask.ReadOnly {
+					m.opts.Registry.SetProvisionStatus(devKey, device.ProvInterrupted, "New Inform arrived before previous RPC finished")
+				}
+			}
+			delete(m.sessions, oldID)
+		}
+	}
+
+	// Issue a dedicated cookie session ID if the CPE used the fallback IP key.
+	newCookie := ""
+	if strings.HasPrefix(sid, "ip-") {
+		sid = newSessionID()
+		newCookie = fmt.Sprintf("MiniACSSession=%s; Path=/; HttpOnly", sid)
+	}
+
+	sess := &Session{
+		ID:           sid,
+		DeviceKey:    devKey,
+		RemoteAddr:   remoteIP,
+		CWMPNS:       env.CWMPNS,
+		CWMPVersion:  env.CWMPVersion,
+		State:        SessionIdle,
+		HoldRequests: env.HoldRequests,
+		CreatedAt:    now,
+		LastActivity: now,
+	}
+	m.sessions[sid] = sess
+	m.mu.Unlock()
+
+	events := make([]string, 0, len(inf.Event))
+	for _, ev := range inf.Event {
+		events = append(events, ev.EventCode)
+	}
+	params := make([]device.ParamUpdate, 0, len(inf.ParameterList))
+	for _, p := range inf.ParameterList {
+		params = append(params, device.ParamUpdate{Name: p.Name, Value: p.Value})
+	}
+
+	dev, isNew := m.opts.Registry.UpsertFromInform(device.InformInfo{
+		Manufacturer:  inf.DeviceId.Manufacturer,
+		OUI:           inf.DeviceId.OUI,
+		ProductClass:  inf.DeviceId.ProductClass,
+		SerialNumber:  inf.DeviceId.SerialNumber,
+		CWMPVersion:   env.CWMPVersion,
+		CWMPNamespace: env.CWMPNS,
+		IPAddress:     remoteIP,
+		Events:        events,
+		Params:        params,
+		Now:           now,
+	})
+
+	if m.opts.CWMPLog != nil {
+		m.opts.CWMPLog.Info("Inform received", "device", devKey, "ip", remoteIP, "events", strings.Join(events, ","), "cwmp", env.CWMPVersion)
+	}
+	if isNew && m.opts.SessionLog != nil {
+		m.opts.SessionLog.Info("Device registered", "device", devKey, "model", string(dev.DataModel))
+	}
+
+	// Automatic read-only discovery tasks when needed (safe in both Monitor and Provisioning modes).
+	qCfg := config.QueueConfig{ExpirationMinutes: 60, MaxRetries: 3}
+	if m.opts.GetQueueConfig != nil {
+		qCfg = m.opts.GetQueueConfig()
+	}
+	exp := now.Add(time.Duration(max(1, qCfg.ExpirationMinutes)) * time.Minute)
+	if dev.DataModel == device.ModelUnknown {
+		_, _ = m.opts.Queue.Enqueue(queue.Task{
+			DeviceKey:  devKey,
+			Kind:       queue.KindGetParameterNames,
+			ReadOnly:   true,
+			ParamPath:  "",
+			NextLevel:  true,
+			MaxRetries: qCfg.MaxRetries,
+			ExpiresAt:  exp,
+			DedupKey:   queue.ComputeDedupKey(devKey, queue.KindGetParameterNames, "root-nextlevel"),
+		}, now)
+	} else if acsCfg.AutoReadManagementServer {
+		root := dev.DataModel.RootPrefix()
+		if _, ok := dev.Params[root+"ManagementServer.URL"]; !ok {
+			_, _ = m.opts.Queue.Enqueue(queue.Task{
+				DeviceKey:  devKey,
+				Kind:       queue.KindGetParameterValues,
+				ReadOnly:   true,
+				ParamNames: []string{root + "ManagementServer."},
+				MaxRetries: qCfg.MaxRetries,
+				ExpiresAt:  exp,
+				DedupKey:   queue.ComputeDedupKey(devKey, queue.KindGetParameterValues, root+"ManagementServer."),
+			}, now)
+		}
+	}
+
+	if m.opts.OnChange != nil {
+		m.opts.OnChange()
+	}
+
+	resp := BuildInformResponse(env.CWMPNS, env.HeaderID, 1)
+	m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusOK, "InformResponse", env.HeaderID, remoteAddr, resp)
+	return http.StatusOK, newCookie, resp
+}
+
+func (m *SessionManager) advanceSession(sess *Session, env *ParsedEnvelope, remoteAddr string, now time.Time) (int, string, []byte) {
+	devKey := sess.DeviceKey
+
+	if sess.ActiveJob != nil && sess.ActiveTask != nil {
+		msgID := m.nextMsgID()
+		out, method, done, outcome := sess.ActiveJob.Next(sess.CWMPNS, msgID, env)
+		if !done && len(out) > 0 {
+			m.mu.Lock()
+			sess.State = SessionAwaitResponse
+			sess.PendingMsgID = msgID
+			sess.LastActivity = now
+			m.mu.Unlock()
+			m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusOK, method, msgID, remoteAddr, out)
+			return http.StatusOK, "", out
+		}
+
+		// Task finished (completed, failed, or requeue).
+		task := sess.ActiveTask
+		m.mu.Lock()
+		sess.ActiveJob = nil
+		sess.ActiveTask = nil
+		sess.State = SessionIdle
+		m.mu.Unlock()
+
+		if outcome.Completed {
+			m.opts.Queue.Complete(task.ID, outcome.Result, outcome.DestVerified, now)
+		} else if outcome.Requeue {
+			m.opts.Queue.RequeueOrFail(task.ID, outcome.Result, now)
+		} else {
+			m.opts.Queue.Fail(task.ID, outcome.Result, now)
+		}
+		if outcome.ProvStatus != "" {
+			m.opts.Registry.SetProvisionStatus(devKey, outcome.ProvStatus, outcome.ProvNote)
+		}
+		if m.opts.OnChange != nil {
+			m.opts.OnChange()
+		}
+	}
+
+	if sess.HoldRequests {
+		// CPE asked ACS to hold requests; wait for next empty POST.
+		return http.StatusNoContent, "", nil
+	}
+
+	mode := config.ModeMonitor
+	if m.opts.GetMode != nil {
+		mode = m.opts.GetMode()
+	}
+
+	nextTask := m.opts.Queue.NextDeliverable(devKey, mode, now)
+	if nextTask == nil {
+		m.mu.Lock()
+		sess.State = SessionClosed
+		delete(m.sessions, sess.ID)
+		m.mu.Unlock()
+		m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusNoContent, "HTTP 204", "", remoteAddr, nil)
+		return http.StatusNoContent, "", nil
+	}
+
+	dev, _ := m.opts.Registry.Get(devKey)
+	var job ActiveJob
+	if m.opts.JobFactory != nil {
+		job = m.opts.JobFactory(nextTask, dev)
+	}
+	if job == nil {
+		job = newReadOnlyJob(nextTask)
+	}
+	if job == nil {
+		m.opts.Queue.Fail(nextTask.ID, "No job handler available", now)
+		m.mu.Lock()
+		sess.State = SessionClosed
+		delete(m.sessions, sess.ID)
+		m.mu.Unlock()
+		return http.StatusNoContent, "", nil
+	}
+
+	msgID := m.nextMsgID()
+	out, method, done, outcome := job.Next(sess.CWMPNS, msgID, nil)
+	if done {
+		if outcome.Completed {
+			m.opts.Queue.Complete(nextTask.ID, outcome.Result, outcome.DestVerified, now)
+		} else {
+			m.opts.Queue.Fail(nextTask.ID, outcome.Result, now)
+		}
+		if outcome.ProvStatus != "" {
+			m.opts.Registry.SetProvisionStatus(devKey, outcome.ProvStatus, outcome.ProvNote)
+		}
+		m.mu.Lock()
+		sess.State = SessionClosed
+		delete(m.sessions, sess.ID)
+		m.mu.Unlock()
+		return http.StatusNoContent, "", nil
+	}
+
+	m.mu.Lock()
+	sess.ActiveTask = nextTask
+	sess.ActiveJob = job
+	sess.State = SessionAwaitResponse
+	sess.PendingMsgID = msgID
+	sess.LastActivity = now
+	m.mu.Unlock()
+
+	m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusOK, method, msgID, remoteAddr, out)
+	return http.StatusOK, "", out
+}
+
+func (m *SessionManager) nextMsgID() string {
+	return fmt.Sprintf("miniacs-%d", m.msgSeq.Add(1))
+}
+
+func remoteHost(addr string) string {
+	h, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return h
+}
+
+func newSessionID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+type readOnlyJob struct {
+	task *queue.Task
+	sent bool
+}
+
+func newReadOnlyJob(t *queue.Task) ActiveJob {
+	if t == nil || !t.ReadOnly {
+		return nil
+	}
+	return &readOnlyJob{task: t}
+}
+
+func (j *readOnlyJob) Next(cwmpNS, msgID string, resp *ParsedEnvelope) ([]byte, string, bool, TaskOutcome) {
+	if !j.sent {
+		j.sent = true
+		switch j.task.Kind {
+		case queue.KindGetRPCMethods:
+			return BuildGetRPCMethods(cwmpNS, msgID), "GetRPCMethods", false, TaskOutcome{}
+		case queue.KindGetParameterNames:
+			return BuildGetParameterNames(cwmpNS, msgID, j.task.ParamPath, j.task.NextLevel), "GetParameterNames", false, TaskOutcome{}
+		case queue.KindGetParameterValues:
+			names := j.task.ParamNames
+			if len(names) == 0 && j.task.ParamPath != "" {
+				names = []string{j.task.ParamPath}
+			}
+			return BuildGetParameterValues(cwmpNS, msgID, names), "GetParameterValues", false, TaskOutcome{}
+		default:
+			return nil, "", true, TaskOutcome{Result: "Unsupported read-only task"}
+		}
+	}
+	if resp == nil {
+		return nil, "", true, TaskOutcome{Requeue: true, Result: "Session interrupted"}
+	}
+	if resp.Fault != nil {
+		return nil, "", true, TaskOutcome{
+			Result: fmt.Sprintf("CWMP Fault %d: %s", resp.Fault.CWMPFaultCode, resp.Fault.CWMPFaultString),
+		}
+	}
+	return nil, "", true, TaskOutcome{Completed: true, Result: "OK"}
+}

@@ -1,0 +1,333 @@
+package device
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"miniacs/internal/security"
+)
+
+// DataModel represents the TR-069 root data model detected on a CPE.
+type DataModel string
+
+const (
+	ModelUnknown DataModel = "Unknown"
+	ModelTR098   DataModel = "TR-098"
+	ModelTR181   DataModel = "TR-181"
+)
+
+// RootPrefix returns the management data model root path ("InternetGatewayDevice." or "Device.").
+func (m DataModel) RootPrefix() string {
+	switch m {
+	case ModelTR098:
+		return "InternetGatewayDevice."
+	case ModelTR181:
+		return "Device."
+	default:
+		return ""
+	}
+}
+
+// ProvisionStatus describes the latest provisioning state for a device.
+type ProvisionStatus string
+
+const (
+	ProvNone             ProvisionStatus = "None"
+	ProvPending          ProvisionStatus = "Pending"
+	ProvAccepted         ProvisionStatus = "Configuration accepted"
+	ProvApplied          ProvisionStatus = "Configuration applied"
+	ProvCommittedPending ProvisionStatus = "Committed (pending apply)"
+	ProvFault            ProvisionStatus = "CWMP fault"
+	ProvUnsupported      ProvisionStatus = "Unsupported parameter"
+	ProvInterrupted      ProvisionStatus = "Session interrupted"
+	ProvDisconnected     ProvisionStatus = "Device disconnected"
+	ProvTimeout          ProvisionStatus = "Timeout"
+)
+
+// ParamEntry caches a device parameter's redacted value and writability.
+type ParamEntry struct {
+	Value    string
+	Writable *bool
+	Updated  time.Time
+}
+
+// Device holds identity, capability, and cached parameter metadata for one CPE.
+type Device struct {
+	Key                  string
+	Manufacturer         string
+	OUI                  string
+	ProductClass         string
+	SerialNumber         string
+	HardwareVersion      string
+	SoftwareVersion      string
+	CWMPVersion          string
+	CWMPNamespace        string
+	IPAddress            string
+	DataModel            DataModel
+	ConnectionRequestURL string
+	ProvisioningCode     string
+	LastEvents           []string
+	LastEventSummary     string
+	InformCount          int
+	FirstSeen            time.Time
+	LastSeen             time.Time
+	ProvisionStatus      ProvisionStatus
+	ProvisionNote        string
+	Params               map[string]ParamEntry
+}
+
+// InformInfo carries normalized Inform identity and parameter data into the Registry.
+type InformInfo struct {
+	Manufacturer  string
+	OUI           string
+	ProductClass  string
+	SerialNumber  string
+	CWMPVersion   string
+	CWMPNamespace string
+	IPAddress     string
+	Events        []string
+	Params        []ParamUpdate
+	Now           time.Time
+}
+
+// ParamUpdate represents an inbound parameter name/value pair.
+type ParamUpdate struct {
+	Name  string
+	Value string
+}
+
+// ParamMeta represents writability metadata learned from GetParameterNamesResponse.
+type ParamMeta struct {
+	Name     string
+	Writable bool
+}
+
+// MakeKey constructs the canonical device identifier OUI-ProductClass-Serial.
+func MakeKey(oui, productClass, serial string) string {
+	o := strings.TrimSpace(oui)
+	pc := strings.TrimSpace(productClass)
+	sn := strings.TrimSpace(serial)
+	if o == "" {
+		o = "UNKNOWN"
+	}
+	if pc == "" {
+		pc = "CPE"
+	}
+	if sn == "" {
+		sn = "NOSERIAL"
+	}
+	return fmt.Sprintf("%s-%s-%s", o, pc, sn)
+}
+
+// Registry stores discovered CPE devices in memory, thread-safely.
+type Registry struct {
+	mu      sync.RWMutex
+	devices map[string]*Device
+}
+
+// NewRegistry creates an empty in-memory device Registry.
+func NewRegistry() *Registry {
+	return &Registry{
+		devices: make(map[string]*Device),
+	}
+}
+
+// UpsertFromInform creates or updates a device entry from a parsed CWMP Inform.
+// It returns a deep copy of the Device and whether this was a newly registered device.
+func (r *Registry) UpsertFromInform(info InformInfo) (Device, bool) {
+	now := info.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	key := MakeKey(info.OUI, info.ProductClass, info.SerialNumber)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	d, exists := r.devices[key]
+	if !exists {
+		d = &Device{
+			Key:             key,
+			DataModel:       ModelUnknown,
+			FirstSeen:       now,
+			ProvisionStatus: ProvNone,
+			Params:          make(map[string]ParamEntry),
+		}
+		r.devices[key] = d
+	}
+
+	if info.Manufacturer != "" {
+		d.Manufacturer = info.Manufacturer
+	}
+	if info.OUI != "" {
+		d.OUI = info.OUI
+	}
+	if info.ProductClass != "" {
+		d.ProductClass = info.ProductClass
+	}
+	if info.SerialNumber != "" {
+		d.SerialNumber = info.SerialNumber
+	}
+	if info.CWMPVersion != "" {
+		d.CWMPVersion = info.CWMPVersion
+	}
+	if info.CWMPNamespace != "" {
+		d.CWMPNamespace = info.CWMPNamespace
+	}
+	if info.IPAddress != "" {
+		d.IPAddress = info.IPAddress
+	}
+	d.LastEvents = append([]string(nil), info.Events...)
+	d.LastEventSummary = strings.Join(info.Events, ", ")
+	d.InformCount++
+	d.LastSeen = now
+
+	r.ingestParamsLocked(d, info.Params, now)
+	return cloneDevice(d), !exists
+}
+
+// UpdateParams merges GPV/Inform parameter values into the device cache, redacting secrets at ingest.
+func (r *Registry) UpdateParams(key string, params []ParamUpdate, now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.devices[key]
+	if !ok {
+		return
+	}
+	r.ingestParamsLocked(d, params, now)
+	d.LastSeen = now
+}
+
+// UpdateWritable merges GetParameterNames writability flags into the device cache.
+func (r *Registry) UpdateWritable(key string, metas []ParamMeta, now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.devices[key]
+	if !ok {
+		return
+	}
+	for _, m := range metas {
+		detectModelFromName(d, m.Name)
+		entry := d.Params[m.Name]
+		w := m.Writable
+		entry.Writable = &w
+		entry.Updated = now
+		d.Params[m.Name] = entry
+	}
+	d.LastSeen = now
+}
+
+// SetProvisionStatus updates the device's provisioning status and note.
+func (r *Registry) SetProvisionStatus(key string, status ProvisionStatus, note string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.devices[key]
+	if !ok {
+		return
+	}
+	d.ProvisionStatus = status
+	d.ProvisionNote = note
+}
+
+// Get returns a copy of the device matching key.
+func (r *Registry) Get(key string) (Device, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	d, ok := r.devices[key]
+	if !ok {
+		return Device{}, false
+	}
+	return cloneDevice(d), true
+}
+
+// List returns copies of all registered devices ordered by LastSeen descending.
+func (r *Registry) List() []Device {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Device, 0, len(r.devices))
+	for _, d := range r.devices {
+		out = append(out, cloneDevice(d))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].LastSeen.Equal(out[j].LastSeen) {
+			return out[i].LastSeen.After(out[j].LastSeen)
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
+}
+
+// Count returns the number of registered devices.
+func (r *Registry) Count() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.devices)
+}
+
+func (r *Registry) ingestParamsLocked(d *Device, params []ParamUpdate, now time.Time) {
+	for _, p := range params {
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			continue
+		}
+		detectModelFromName(d, name)
+
+		val := p.Value
+		if security.IsSensitiveKey(name) {
+			val = security.RedactedPlaceholder
+		} else {
+			val = security.RedactString(val)
+		}
+
+		entry := d.Params[name]
+		entry.Value = val
+		entry.Updated = now
+		d.Params[name] = entry
+
+		switch {
+		case strings.HasSuffix(name, ".DeviceInfo.HardwareVersion"):
+			if val != "" {
+				d.HardwareVersion = val
+			}
+		case strings.HasSuffix(name, ".DeviceInfo.SoftwareVersion"):
+			if val != "" {
+				d.SoftwareVersion = val
+			}
+		case strings.HasSuffix(name, ".DeviceInfo.ProvisioningCode"):
+			d.ProvisioningCode = val
+		case strings.HasSuffix(name, ".ManagementServer.ConnectionRequestURL"):
+			d.ConnectionRequestURL = val
+		}
+	}
+}
+
+func detectModelFromName(d *Device, name string) {
+	if strings.HasPrefix(name, "InternetGatewayDevice.") {
+		d.DataModel = ModelTR098
+	} else if strings.HasPrefix(name, "Device.") && d.DataModel == ModelUnknown {
+		d.DataModel = ModelTR181
+	}
+}
+
+func cloneDevice(d *Device) Device {
+	cp := *d
+	cp.LastEvents = append([]string(nil), d.LastEvents...)
+	cp.Params = make(map[string]ParamEntry, len(d.Params))
+	for k, v := range d.Params {
+		if v.Writable != nil {
+			w := *v.Writable
+			v.Writable = &w
+		}
+		cp.Params[k] = v
+	}
+	return cp
+}

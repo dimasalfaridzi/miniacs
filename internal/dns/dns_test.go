@@ -1,0 +1,95 @@
+package dns
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	mdns "github.com/miekg/dns"
+)
+
+func TestBuildReply(t *testing.T) {
+	recs := map[string]RecordEntry{
+		"acs.miniacs.lab.": {
+			Hostname: "acs.miniacs.lab.",
+			IP:       netip.MustParseAddr("192.168.77.1"),
+			TTL:      60,
+		},
+	}
+
+	// Known A query (case-insensitive)
+	qA := new(mdns.Msg)
+	qA.SetQuestion("ACS.MiniACS.Lab.", mdns.TypeA)
+	resp, rcode, ans := BuildReply(qA, recs, false)
+	if rcode != "NOERROR" || len(resp.Answer) != 1 || ans != "192.168.77.1" {
+		t.Fatalf("unexpected A reply: rcode=%s ans=%s len=%d", rcode, ans, len(resp.Answer))
+	}
+	if resp.RecursionAvailable {
+		t.Fatalf("RecursionAvailable must be false")
+	}
+
+	// Known AAAA query -> NOERROR empty answer
+	qAAAA := new(mdns.Msg)
+	qAAAA.SetQuestion("acs.miniacs.lab.", mdns.TypeAAAA)
+	respAAAA, rcodeAAAA, _ := BuildReply(qAAAA, recs, false)
+	if rcodeAAAA != "NOERROR" || len(respAAAA.Answer) != 0 {
+		t.Fatalf("expected NOERROR empty answer for AAAA, got rcode=%s len=%d", rcodeAAAA, len(respAAAA.Answer))
+	}
+
+	// Unknown query -> NXDOMAIN (or REFUSED)
+	qUnk := new(mdns.Msg)
+	qUnk.SetQuestion("unknown.example.com.", mdns.TypeA)
+	_, rcodeUnk, _ := BuildReply(qUnk, recs, false)
+	if rcodeUnk != "NXDOMAIN" {
+		t.Fatalf("expected NXDOMAIN, got %s", rcodeUnk)
+	}
+	_, rcodeRef, _ := BuildReply(qUnk, recs, true)
+	if rcodeRef != "REFUSED" {
+		t.Fatalf("expected REFUSED, got %s", rcodeRef)
+	}
+}
+
+func TestServiceUDPTCPOnLoopback(t *testing.T) {
+	// Find a free port on 127.0.0.1 for TCP+UDP test.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	svc := NewService(Options{
+		BindIP:         netip.MustParseAddr("127.0.0.1"),
+		Port:           port,
+		ACSHostname:    "acs.miniacs.lab",
+		ACSIP:          netip.MustParseAddr("192.168.77.1"),
+		DefaultTTL:     60,
+		DiagnosticMode: true,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := svc.Start(ctx); err != nil {
+		t.Fatalf("DNS Start: %v", err)
+	}
+	defer svc.Stop(context.Background())
+
+	addr := svc.Status().Addr
+	for _, netProto := range []string{"udp", "tcp"} {
+		c := &mdns.Client{Net: netProto, Timeout: 2 * time.Second}
+		m := new(mdns.Msg)
+		m.SetQuestion("acs.miniacs.lab.", mdns.TypeA)
+		r, _, err := c.Exchange(m, addr)
+		if err != nil {
+			t.Fatalf("%s exchange failed: %v", netProto, err)
+		}
+		if r.Rcode != mdns.RcodeSuccess || len(r.Answer) != 1 {
+			t.Fatalf("%s unexpected reply: %+v", netProto, r)
+		}
+	}
+
+	if len(svc.QueryLog()) < 2 {
+		t.Fatalf("expected at least 2 query log entries, got %d", len(svc.QueryLog()))
+	}
+}

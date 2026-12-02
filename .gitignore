@@ -1,0 +1,6 @@
+dist/
+*.syso
+*.exe
+*.test
+/tmp/
+coverage.out

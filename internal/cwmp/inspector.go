@@ -34,8 +34,12 @@ func NewInspector(capacity int) *Inspector {
 	if capacity <= 0 {
 		capacity = 2000
 	}
+	initCap := capacity
+	if initCap > 256 {
+		initCap = 256
+	}
 	return &Inspector{
-		entries:  make([]InspectorEntry, 0, min(capacity, 256)),
+		entries:  make([]InspectorEntry, 0, initCap),
 		capacity: capacity,
 	}
 }
@@ -60,7 +64,10 @@ func (i *Inspector) Record(deviceKey, direction string, httpStatus int, method, 
 
 	i.mu.Lock()
 	if len(i.entries) >= i.capacity {
-		drop := max(1, i.capacity/10)
+		drop := i.capacity / 10
+		if drop < 1 {
+			drop = 1
+		}
 		copy(i.entries, i.entries[drop:])
 		i.entries = i.entries[:len(i.entries)-drop]
 	}

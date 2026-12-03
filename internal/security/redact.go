@@ -33,7 +33,7 @@ func RegisterSecret(s string) {
 // ClearSecrets removes all registered runtime secrets (primarily for tests).
 func ClearSecrets() {
 	secretsMu.Lock()
-	clear(secrets)
+	secrets = make(map[string]struct{})
 	secretsMu.Unlock()
 }
 

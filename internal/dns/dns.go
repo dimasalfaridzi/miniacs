@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/netip"
 	"strings"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/miekg/dns"
 	"miniacs/internal/dhcp"
+	"miniacs/internal/logging"
 )
 
 // RecordEntry defines a local static DNS A record.
@@ -42,7 +42,7 @@ type Options struct {
 	Records        []RecordEntry
 	DiagnosticMode bool
 	RefuseUnknown  bool
-	Logger         *slog.Logger
+	Logger         *logging.Logger
 }
 
 // Service serves local authoritative DNS responses on UDP and TCP for the isolated subnet.
@@ -281,7 +281,10 @@ func (s *Service) appendQueryLog(e QueryLogEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.logs) >= s.maxLogs {
-		drop := max(1, s.maxLogs/10)
+		drop := s.maxLogs / 10
+		if drop < 1 {
+			drop = 1
+		}
 		copy(s.logs, s.logs[drop:])
 		s.logs = s.logs[:len(s.logs)-drop]
 	}

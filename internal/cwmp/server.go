@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -15,6 +14,7 @@ import (
 
 	"miniacs/internal/config"
 	"miniacs/internal/dhcp"
+	"miniacs/internal/logging"
 )
 
 // ServerOptions configures the MiniACS CWMP HTTP listener.
@@ -25,8 +25,8 @@ type ServerOptions struct {
 	MaxBodyBytes   int64
 	SessionTimeout time.Duration
 	SessionManager *SessionManager
-	HTTPLog        *slog.Logger
-	CWMPLog        *slog.Logger
+	HTTPLog        *logging.Logger
+	CWMPLog        *logging.Logger
 }
 
 // Server serves TR-069 CWMP over HTTP strictly on the configured provisioning interface.

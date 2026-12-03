@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -14,6 +13,7 @@ import (
 
 	"miniacs/internal/config"
 	"miniacs/internal/device"
+	"miniacs/internal/logging"
 	"miniacs/internal/queue"
 )
 
@@ -71,9 +71,9 @@ type SessionOptions struct {
 	GetMode        func() config.OperatingMode
 	GetACSConfig   func() config.ACSConfig
 	GetQueueConfig func() config.QueueConfig
-	SessionLog     *slog.Logger
-	CWMPLog        *slog.Logger
-	SecurityLog    *slog.Logger
+	SessionLog     *logging.Logger
+	CWMPLog        *logging.Logger
+	SecurityLog    *logging.Logger
 	OnChange       func()
 }
 
@@ -414,7 +414,11 @@ func (m *SessionManager) handleInform(cookieSID, remoteIP, remoteAddr string, en
 	if m.opts.GetQueueConfig != nil {
 		qCfg = m.opts.GetQueueConfig()
 	}
-	exp := now.Add(time.Duration(max(1, qCfg.ExpirationMinutes)) * time.Minute)
+	expMin := qCfg.ExpirationMinutes
+	if expMin < 1 {
+		expMin = 1
+	}
+	exp := now.Add(time.Duration(expMin) * time.Minute)
 	if dev.DataModel == device.ModelUnknown {
 		_, _ = m.opts.Queue.Enqueue(queue.Task{
 			DeviceKey:  devKey,

@@ -1,13 +1,18 @@
-# Process-scoped MinGW-w64 / CGO environment for MiniACS builds and tests.
-# Prepends C:\msys64\mingw64\bin so MSYS2's libwinpthread-1.dll (which exports
-# clock_gettime64 required by GCC 16.2.0 cc1.exe) takes precedence over older
-# copies in C:\WSJT\wsjtx\bin and C:\JTDX64\159-32A\bin.
+# Process-scoped MinGW-w64 / CGO / Go 1.20.14 environment for MiniACS Windows 7 builds and tests.
+# Prepends C:\msys64\mingw64\bin (for MSYS2 libwinpthread-1.dll) and Go 1.20.14 SDK bin
+# (last Go release targeting Windows 7 SP1 x64).
 
 $mingwBin = 'C:\msys64\mingw64\bin'
-if (Test-Path -LiteralPath $mingwBin) {
-    $parts = ($env:PATH -split ';') | Where-Object { $_ -and ($_ -ne $mingwBin) }
-    $env:PATH = ($mingwBin + ';' + ($parts -join ';'))
+$go20Bin = Join-Path $env:USERPROFILE 'sdk\go1.20.14\bin'
+
+$parts = ($env:PATH -split ';') | Where-Object {
+    $_ -and ($_ -ne $mingwBin) -and ($_ -ne $go20Bin)
 }
+$prefix = @()
+if (Test-Path -LiteralPath $mingwBin) { $prefix += $mingwBin }
+if (Test-Path -LiteralPath $go20Bin) { $prefix += $go20Bin }
+$env:PATH = (($prefix + $parts) -join ';')
+
 $env:CGO_ENABLED = '1'
 $env:CC = 'gcc'
 $env:CXX = 'g++'

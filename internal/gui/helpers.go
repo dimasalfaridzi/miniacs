@@ -32,14 +32,12 @@ func formatSvcStatus(st dhcp.StatusSnapshot) string {
 func runAsync(w fyne.Window, fn func() error, onDone func(error)) {
 	go func() {
 		err := fn()
-		fyne.Do(func() {
-			if err != nil {
-				dialog.ShowError(err, w)
-			}
-			if onDone != nil {
-				onDone(err)
-			}
-		})
+		if err != nil {
+			dialog.ShowError(err, w)
+		}
+		if onDone != nil {
+			onDone(err)
+		}
 	}()
 }
 

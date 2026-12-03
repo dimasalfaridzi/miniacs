@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/netip"
 	"strings"
@@ -51,16 +50,16 @@ type Controller struct {
 	cfg          config.Config
 	mode         config.OperatingMode
 	logMgr       *logging.Manager
-	appLog       *slog.Logger
-	netLog       *slog.Logger
-	dhcpLog      *slog.Logger
-	dnsLog       *slog.Logger
-	httpLog      *slog.Logger
-	cwmpLog      *slog.Logger
-	sessLog      *slog.Logger
-	provLog      *slog.Logger
-	queueLog     *slog.Logger
-	secLog       *slog.Logger
+	appLog       *logging.Logger
+	netLog       *logging.Logger
+	dhcpLog      *logging.Logger
+	dnsLog       *logging.Logger
+	httpLog      *logging.Logger
+	cwmpLog      *logging.Logger
+	sessLog      *logging.Logger
+	provLog      *logging.Logger
+	queueLog     *logging.Logger
+	secLog       *logging.Logger
 	configurator *network.Configurator
 	adapters     []network.Adapter
 	registry     *device.Registry
@@ -432,6 +431,13 @@ func (c *Controller) ServicesRunning() bool {
 		(c.acsSvc != nil && c.acsSvc.Status().State == dhcp.StateRunning)
 }
 
+func expDuration(minutes int) time.Duration {
+	if minutes < 1 {
+		minutes = 1
+	}
+	return time.Duration(minutes) * time.Minute
+}
+
 // QueueReadOnly enqueues a read-only CWMP task (GPN, GPV, or GetRPCMethods) for a device.
 func (c *Controller) QueueReadOnly(deviceKey string, kind queue.TaskKind, path string, nextLevel bool) error {
 	cfg := c.Config()
@@ -443,7 +449,7 @@ func (c *Controller) QueueReadOnly(deviceKey string, kind queue.TaskKind, path s
 		ParamPath:  path,
 		NextLevel:  nextLevel,
 		MaxRetries: cfg.Queue.MaxRetries,
-		ExpiresAt:  now.Add(time.Duration(max(1, cfg.Queue.ExpirationMinutes)) * time.Minute),
+		ExpiresAt:  now.Add(expDuration(cfg.Queue.ExpirationMinutes)),
 	}
 	if kind == queue.KindGetParameterValues && path != "" {
 		task.ParamNames = []string{path}
@@ -490,7 +496,7 @@ func (c *Controller) ApproveProvision(deviceKey, profileID string) error {
 		Approved:   true,
 		Profile:    prof,
 		MaxRetries: cfg.Queue.MaxRetries,
-		ExpiresAt:  now.Add(time.Duration(max(1, cfg.Queue.ExpirationMinutes)) * time.Minute),
+		ExpiresAt:  now.Add(expDuration(cfg.Queue.ExpirationMinutes)),
 		DedupKey:   queue.ComputeProfileDedupKey(deviceKey, *prof),
 	}, now)
 	if err != nil {

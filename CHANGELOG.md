@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.0-win7] - 2026-12-03
+
+### Changed (Windows 7 SP1 x64 Compatibility Branch)
+- Switched build toolchain on `win7` branch to `go1.20.14` (side-by-side) so PE `MajorSubsystemVersion` targets `6` (Windows 7+) instead of `10` (Windows 10+).
+- Replaced Go 1.21+ `log/slog` and built-ins (`min`, `max`, `clear`) with Go 1.20-compatible `internal/logging` and helpers.
+- Pinned dependencies to Go 1.20-compatible versions (`fyne.io/fyne/v2 v2.4.5`, `github.com/miekg/dns v1.1.58`, `github.com/insomniacslk/dhcp v0.0.0-20240227161007-c728f5dd21c8`, `golang.org/x/sys v0.18.0`).
+- Added Windows 7 / 8 / 8.1 `<supportedOS>` entries to `assets/MiniACS.exe.manifest`.
+- Updated `scripts/build.ps1` to output Windows 7 binaries into `dist\win7\` and verify `MajorSubsystemVersion <= 6`.
+
 ## [1.0.0] - 2026-12-02
 
 ### Added

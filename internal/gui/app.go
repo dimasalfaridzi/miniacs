@@ -65,9 +65,7 @@ func Run(ctrl *app.Controller) {
 						defer cancel()
 						_ = ctrl.StopServices(ctx)
 						stopTicker()
-						fyne.Do(func() {
-							w.Close()
-						})
+						w.Close()
 					}()
 				}, w)
 			return
@@ -143,7 +141,10 @@ func BuildMainUI(a fyne.App, w fyne.Window, ctrl *app.Controller, th *compactThe
 		recent := ctrl.LogManager().Recent(150)
 		var dashLines []string
 		var dhcpLines []string
-		startDash := max(0, len(recent)-20)
+		startDash := len(recent) - 20
+		if startDash < 0 {
+			startDash = 0
+		}
 		for i := startDash; i < len(recent); i++ {
 			dashLines = append(dashLines, recent[i].FormatLine())
 		}
@@ -168,9 +169,7 @@ func BuildMainUI(a fyne.App, w fyne.Window, ctrl *app.Controller, th *compactThe
 				return
 			case <-ticker.C:
 				snap := ctrl.Snapshot()
-				fyne.Do(func() {
-					applySnap(snap)
-				})
+				applySnap(snap)
 			}
 		}
 	}()

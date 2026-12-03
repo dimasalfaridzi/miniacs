@@ -1,7 +1,6 @@
 package gui
 
 import (
-	"log/slog"
 	"path/filepath"
 	"testing"
 
@@ -17,7 +16,7 @@ func TestBuildMainUISmoke(t *testing.T) {
 	defer a.Quit()
 	w := a.NewWindow("Test")
 
-	logMgr := logging.NewManager(logging.Options{Level: slog.LevelInfo})
+	logMgr := logging.NewManager(logging.Options{Level: logging.LevelInfo})
 	cfg := config.Default()
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	ctrl := app.NewController(cfgPath, cfg, logMgr)

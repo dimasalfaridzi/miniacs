@@ -3,7 +3,6 @@ package integration
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -48,7 +47,7 @@ func newHarness(t *testing.T, autoReadMS bool) *testHarness {
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 
-	logMgr := logging.NewManager(logging.Options{Level: slog.LevelDebug})
+	logMgr := logging.NewManager(logging.Options{Level: logging.LevelDebug})
 	reg := device.NewRegistry()
 	q := queue.NewQueue()
 	insp := cwmp.NewInspector(2000)

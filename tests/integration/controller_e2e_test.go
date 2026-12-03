@@ -3,7 +3,6 @@ package integration
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"net"
 	"os/exec"
 	"path/filepath"
@@ -30,9 +29,28 @@ func freeTCPPort(t *testing.T) int {
 	return port
 }
 
+func freeDualPort(t *testing.T) int {
+	t.Helper()
+	for i := 0; i < 20; i++ {
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			continue
+		}
+		cand := pc.LocalAddr().(*net.UDPAddr).Port
+		ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cand))
+		_ = pc.Close()
+		if err == nil {
+			_ = ln.Close()
+			return cand
+		}
+	}
+	t.Fatal("failed to find free dual UDP+TCP port on 127.0.0.1")
+	return 0
+}
+
 func TestControllerLoopbackWithExternalCPESim(t *testing.T) {
 	acsPort := freeTCPPort(t)
-	dnsPort := freeTCPPort(t)
+	dnsPort := freeDualPort(t)
 
 	cfg := config.Default()
 	cfg.Network.AdapterName = config.LoopbackAdapterName
@@ -42,7 +60,7 @@ func TestControllerLoopbackWithExternalCPESim(t *testing.T) {
 	cfg.ACS.Enabled = true
 	cfg.ACS.Port = acsPort
 
-	logMgr := logging.NewManager(logging.Options{Level: slog.LevelDebug})
+	logMgr := logging.NewManager(logging.Options{Level: logging.LevelDebug})
 	defer logMgr.Close()
 
 	ctrl := app.NewController(filepath.Join(t.TempDir(), "config.json"), cfg, logMgr)

@@ -2,7 +2,6 @@ package provision
 
 import (
 	"fmt"
-	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -10,6 +9,7 @@ import (
 	"miniacs/internal/config"
 	"miniacs/internal/cwmp"
 	"miniacs/internal/device"
+	"miniacs/internal/logging"
 	"miniacs/internal/queue"
 	"miniacs/internal/security"
 )
@@ -155,12 +155,12 @@ type Job struct {
 	root         string
 	targetParams []cwmp.SetParam
 	spvStatus    int
-	log          *slog.Logger
+	log          *logging.Logger
 	history      *HistoryStore
 }
 
 // NewJob constructs a provisioning Job for task and device.
-func NewJob(task *queue.Task, dev device.Device, log *slog.Logger, history *HistoryStore) cwmp.ActiveJob {
+func NewJob(task *queue.Task, dev device.Device, log *logging.Logger, history *HistoryStore) cwmp.ActiveJob {
 	return &Job{
 		task:    task,
 		dev:     dev,

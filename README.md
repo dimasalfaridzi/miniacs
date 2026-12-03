@@ -11,18 +11,19 @@ It is **not** a production ACS replacement (such as GenieACS) and does **not** i
 - **Safety & Security**: Defaults to read-only **Monitor mode**; requires explicit switch to **Provisioning mode**, change preview, and operator authorization confirmation before write RPCs; encrypts saved profile passwords with Windows **DPAPI**; centrally redacts credentials and strips HTTP `Authorization` headers across logs, device cache, and SOAP Inspector.
 - **Desktop GUI**: Compact 9-tab Fyne v2 interface (`Dashboard`, `Network`, `DHCP`, `DNS`, `Devices`, `Provisioning`, `CWMP Inspector`, `Logs`, `Settings`) with light/dark/system themes.
 
-## Building & Testing from Source
+## Building & Testing from Source (Windows 7 Branch)
 
-Requires Go 1.26+/1.27+ (Windows AMD64) and MSYS2 MinGW-w64 (`C:\msys64\mingw64\bin`). Scripts in `scripts/` automatically prepend `C:\msys64\mingw64\bin` for the build process to prevent `libwinpthread-1.dll` shadowing (see [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md)).
+This `win7` branch targets **Windows 7 SP1, 8.1, 10, and 11 (AMD64)** using **Go 1.20.14** and **Fyne v2.4.5** (`master` remains on Go 1.27.4 / Fyne v2.8.3).
+
+Requires Go 1.20.14 (`go1.20.14 download`), MSYS2 MinGW-w64 (`C:\msys64\mingw64\bin`), and `scripts\env.ps1` (which automatically prepends `C:\msys64\mingw64\bin` and Go 1.20.14 for the build process).
 
 ```powershell
 Set-Location -LiteralPath 'D:\##KLCBS-DEV##\miniacs'
-.\scripts\check-env.ps1
 .\scripts\test.ps1 -Race
 .\scripts\build.ps1 -Version 1.0.0 -IncludeMesa
 ```
 
-Release artifacts are written to `dist\MiniACS.exe`, `dist\MiniACS-debug.exe`, `dist\SHA256SUMS.txt`, and (when `-IncludeMesa` is used) the portable Mesa3D 26.3.1 OpenGL DLLs (`opengl32.dll`, `libgallium_wgl.dll`, `dxil.dll`, `MESA3D-NOTICE.txt`) for Windows Remote Desktop compatibility.
+Release artifacts for Windows 7+ are written to `dist\win7\MiniACS.exe`, `dist\win7\MiniACS-debug.exe`, `dist\win7\SHA256SUMS.txt`, and (when `-IncludeMesa` is used) the portable Mesa3D 26.3.1 OpenGL DLLs (`opengl32.dll`, `libgallium_wgl.dll`, `dxil.dll`, `MESA3D-NOTICE.txt`).
 
 ## Documentation
 

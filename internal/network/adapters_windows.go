@@ -13,10 +13,11 @@ import (
 )
 
 const (
-	ifTypeEthernet = 6
-	ifTypeWiFi     = 71
-	ifTypeLoopback = 24
-	ipAdapterDHCP  = 0x0004
+	ifTypeEthernet         = 6
+	ifTypeWiFi             = 71
+	ifTypeLoopback         = 24
+	ipAdapterDHCP          = 0x0004
+	gaaFlagIncludeGateways = 0x0080
 )
 
 // Adapter describes a Windows network interface discovered via GetAdaptersAddresses.
@@ -70,7 +71,7 @@ func (a Adapter) GatewayStrings() []string {
 
 // EnumerateAdapters queries Windows IP Helper APIs for all IPv4 network adapters.
 func EnumerateAdapters() ([]Adapter, error) {
-	flags := uint32(windows.GAA_FLAG_INCLUDE_PREFIX | windows.GAA_FLAG_INCLUDE_GATEWAYS)
+	flags := uint32(windows.GAA_FLAG_INCLUDE_PREFIX | gaaFlagIncludeGateways)
 	size := uint32(16384)
 	var buf []byte
 	for attempt := 0; attempt < 5; attempt++ {

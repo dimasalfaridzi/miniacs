@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"testing"
@@ -52,13 +53,25 @@ func TestBuildReply(t *testing.T) {
 }
 
 func TestServiceUDPTCPOnLoopback(t *testing.T) {
-	// Find a free port on 127.0.0.1 for TCP+UDP test.
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// Find a port free for both UDP and TCP on 127.0.0.1 (avoids Windows excluded UDP ranges).
+	var port int
+	for i := 0; i < 20; i++ {
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			continue
+		}
+		cand := pc.LocalAddr().(*net.UDPAddr).Port
+		ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cand))
+		_ = pc.Close()
+		if err == nil {
+			_ = ln.Close()
+			port = cand
+			break
+		}
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
+	if port == 0 {
+		t.Fatal("failed to find free dual UDP+TCP port on 127.0.0.1")
+	}
 
 	svc := NewService(Options{
 		BindIP:         netip.MustParseAddr("127.0.0.1"),

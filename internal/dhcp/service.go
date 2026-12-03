@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/netip"
 	"sync"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
+	"miniacs/internal/logging"
 )
 
 // ServiceState represents an independent service's lifecycle state.
@@ -43,7 +43,7 @@ type Options struct {
 	PoolEnd              netip.Addr
 	AllowTestLoopback    bool
 	OverrideReplyAddress *net.UDPAddr // Optional override for loopback unit/integration tests
-	Logger               *slog.Logger
+	Logger               *logging.Logger
 	OnLeaseEvent         func(event string, lease Lease)
 }
 

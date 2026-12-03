@@ -66,3 +66,10 @@ Verified via `scripts/check-env.ps1`:
 - Pure unit tests (`config`, `cwmp`, `device`, `logging`, `network`, `provision`, `queue`, `security`, `gui`) run cleanly inside the restricted sandbox.
 - Socket-based loopback tests (`internal/dhcp`, `internal/dns`, `tests/integration`, and `scripts/test.ps1`) require network loopback sockets and must be run outside the restricted sandbox (or in a normal Windows PowerShell session).
 
+## 7. Windows 7 SP1 x64 Branch (`win7`)
+
+- Go 1.21+ dropped Windows 7 support (`MajorSubsystemVersion 10` and Windows 10 runtime imports).
+- The `win7` branch uses **Go 1.20.14** (`%USERPROFILE%\sdk\go1.20.14\bin`) prepended by `scripts/env.ps1`, alongside **Fyne v2.4.5**, `miekg/dns v1.1.58`, `insomniacslk/dhcp v0.0.0-20240227161007-c728f5dd21c8`, and `golang.org/x/sys v0.18.0`.
+- Outputs are placed in `dist\win7\` with PE `MajorSubsystemVersion 6` and Windows 7 `<supportedOS>` manifest entries.
+
+

@@ -38,28 +38,34 @@ try {
         throw "goversioninfo failed with exit code $LASTEXITCODE"
     }
 
-    New-Item -ItemType Directory -Path 'dist' -Force | Out-Null
+    New-Item -ItemType Directory -Path 'dist\win7' -Force | Out-Null
 
-    Write-Host '=== Building release dist\MiniACS.exe ==='
-    & go build -trimpath -ldflags "-H windowsgui -s -w -X main.version=$Version -extldflags=-static" -o 'dist\MiniACS.exe' .
+    Write-Host '=== Building release dist\win7\MiniACS.exe ==='
+    & go build -trimpath -ldflags "-H windowsgui -s -w -X main.version=$Version -extldflags=-static" -o 'dist\win7\MiniACS.exe' .
     if ($LASTEXITCODE -ne 0) {
         throw "release build failed with exit code $LASTEXITCODE"
     }
 
-    Write-Host '=== Building debug dist\MiniACS-debug.exe ==='
-    & go build -trimpath -ldflags "-s -w -X main.version=$Version -extldflags=-static" -o 'dist\MiniACS-debug.exe' .
+    Write-Host '=== Building debug dist\win7\MiniACS-debug.exe ==='
+    & go build -trimpath -ldflags "-s -w -X main.version=$Version -extldflags=-static" -o 'dist\win7\MiniACS-debug.exe' .
     if ($LASTEXITCODE -ne 0) {
         throw "debug build failed with exit code $LASTEXITCODE"
     }
 
-    Write-Host '=== Checking DLL imports on dist\MiniACS.exe ==='
-    $dllLines = & 'C:\msys64\mingw64\bin\objdump.exe' -p 'dist\MiniACS.exe' | Select-String 'DLL Name:'
+    Write-Host '=== Checking PE subsystem and DLL imports on dist\win7\MiniACS.exe ==='
+    $peOut = & 'C:\msys64\mingw64\bin\objdump.exe' -p 'dist\win7\MiniACS.exe'
+    $subMatch = $peOut | Select-String 'MajorSubsystemVersion\s+(\d+)'
+    if (-not $subMatch -or [int]$subMatch.Matches[0].Groups[1].Value -gt 6) {
+        throw "Expected MajorSubsystemVersion <= 6 for Windows 7 compatibility, got: $subMatch"
+    }
+    Write-Host "  [OK] $($subMatch.Line.Trim())"
+    $dllLines = $peOut | Select-String 'DLL Name:'
     $allowed = @(
         'ADVAPI32.dll','COMCTL32.dll','COMDLG32.dll','CRYPT32.dll','GDI32.dll',
         'IMM32.dll','KERNEL32.dll','msvcrt.dll','ole32.dll','OPENGL32.dll',
         'SHELL32.dll','USER32.dll','WINMM.dll','WS2_32.dll','dwmapi.dll',
         'SHLWAPI.dll','bcrypt.dll','IPHLPAPI.DLL','DNSAPI.dll','USERENV.dll',
-        'ucrtbase.dll','api-ms-'
+        'ucrtbase.dll'
     )
     $bad = @()
     foreach ($line in $dllLines) {
@@ -67,7 +73,7 @@ try {
             $dll = $Matches[1]
             $ok = $false
             foreach ($a in $allowed) {
-                if ($dll.Equals($a, [System.StringComparison]::OrdinalIgnoreCase) -or $dll.StartsWith($a, [System.StringComparison]::OrdinalIgnoreCase)) {
+                if ($dll.Equals($a, [System.StringComparison]::OrdinalIgnoreCase)) {
                     $ok = $true
                     break
                 }
@@ -80,20 +86,20 @@ try {
         }
     }
     if ($bad.Count -gt 0) {
-        throw ("Non-system DLL dependencies found in dist\MiniACS.exe: {0}" -f ($bad -join ', '))
+        throw ("Non-Win7 or external DLL dependencies found in dist\win7\MiniACS.exe: {0}" -f ($bad -join ', '))
     }
 
     if ($IncludeMesa) {
-        & (Join-Path $PSScriptRoot 'fetch-mesa.ps1') -OutDir 'dist'
+        & (Join-Path $PSScriptRoot 'fetch-mesa.ps1') -OutDir 'dist\win7'
         if ($LASTEXITCODE -ne 0) {
             throw "fetch-mesa.ps1 failed with exit code $LASTEXITCODE"
         }
     }
 
-    Write-Host '=== Writing dist\SHA256SUMS.txt ==='
+    Write-Host '=== Writing dist\win7\SHA256SUMS.txt ==='
     $hashes = @()
-    $sumTargets = @('dist\MiniACS.exe', 'dist\MiniACS-debug.exe')
-    foreach ($optDll in @('dist\opengl32.dll', 'dist\libgallium_wgl.dll', 'dist\dxil.dll')) {
+    $sumTargets = @('dist\win7\MiniACS.exe', 'dist\win7\MiniACS-debug.exe')
+    foreach ($optDll in @('dist\win7\opengl32.dll', 'dist\win7\libgallium_wgl.dll', 'dist\win7\dxil.dll')) {
         if (Test-Path -LiteralPath $optDll) {
             $sumTargets += $optDll
         }
@@ -102,7 +108,7 @@ try {
         $h = Get-FileHash -LiteralPath $file -Algorithm SHA256
         $hashes += ("{0}  {1}" -f $h.Hash.ToLowerInvariant(), (Split-Path -Leaf $file))
     }
-    Set-Content -LiteralPath 'dist\SHA256SUMS.txt' -Value $hashes -Encoding Ascii
+    Set-Content -LiteralPath 'dist\win7\SHA256SUMS.txt' -Value $hashes -Encoding Ascii
 
     Write-Host 'Build and packaging verification complete.'
 } finally {

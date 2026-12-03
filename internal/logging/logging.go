@@ -1,10 +1,8 @@
 package logging
 
 import (
-	"context"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +11,16 @@ import (
 	"time"
 
 	"miniacs/internal/security"
+)
+
+// Level defines structured log severity levels (Go 1.20 compatible, no log/slog dependency).
+type Level int
+
+const (
+	LevelDebug Level = -4
+	LevelInfo  Level = 0
+	LevelWarn  Level = 4
+	LevelError Level = 8
 )
 
 // Supported structured log modules.
@@ -61,7 +69,7 @@ const defaultRingCapacity = 10000
 
 // Options configures the centralized Manager.
 type Options struct {
-	Level      slog.Level
+	Level      Level
 	EnableFile bool
 	LogDir     string
 	Stderr     io.Writer
@@ -72,7 +80,7 @@ type Options struct {
 // and optional stderr, applying credential redaction centrally prior to output.
 type Manager struct {
 	mu       sync.RWMutex
-	level    *slog.LevelVar
+	levelVal atomic.Int64
 	entries  []Entry
 	capacity int
 	seq      atomic.Uint64
@@ -90,16 +98,18 @@ func NewManager(opts Options) *Manager {
 	if capSize <= 0 {
 		capSize = defaultRingCapacity
 	}
-	lv := &slog.LevelVar{}
-	lv.Set(opts.Level)
+	initCap := capSize
+	if initCap > 1024 {
+		initCap = 1024
+	}
 	m := &Manager{
-		level:      lv,
-		entries:    make([]Entry, 0, min(capSize, 1024)),
+		entries:    make([]Entry, 0, initCap),
 		capacity:   capSize,
 		enableFile: opts.EnableFile,
 		logDir:     opts.LogDir,
 		stderr:     opts.Stderr,
 	}
+	m.levelVal.Store(int64(opts.Level))
 	return m
 }
 
@@ -112,28 +122,28 @@ func DefaultLogDir() string {
 	return filepath.Join(base, "MiniACS", "logs")
 }
 
-// ParseLevel converts a string level name into slog.Level.
-func ParseLevel(s string) slog.Level {
+// ParseLevel converts a string level name into Level.
+func ParseLevel(s string) Level {
 	switch strings.ToUpper(strings.TrimSpace(s)) {
 	case "DEBUG":
-		return slog.LevelDebug
+		return LevelDebug
 	case "WARN", "WARNING":
-		return slog.LevelWarn
+		return LevelWarn
 	case "ERROR":
-		return slog.LevelError
+		return LevelError
 	default:
-		return slog.LevelInfo
+		return LevelInfo
 	}
 }
 
 // SetLevel updates the minimum log level at runtime.
-func (m *Manager) SetLevel(lvl slog.Level) {
-	m.level.Set(lvl)
+func (m *Manager) SetLevel(lvl Level) {
+	m.levelVal.Store(int64(lvl))
 }
 
 // Level returns the current minimum log level.
-func (m *Manager) Level() slog.Level {
-	return m.level.Level()
+func (m *Manager) Level() Level {
+	return Level(m.levelVal.Load())
 }
 
 // SetFileLogging enables or disables daily log file output.
@@ -164,13 +174,16 @@ func (m *Manager) Close() error {
 	return nil
 }
 
-// For returns a *slog.Logger tagged with the given module name.
-func (m *Manager) For(module string) *slog.Logger {
-	h := &handler{
-		mgr:    m,
-		module: strings.ToUpper(strings.TrimSpace(module)),
+// For returns a *Logger tagged with the given module name.
+func (m *Manager) For(module string) *Logger {
+	mod := strings.ToUpper(strings.TrimSpace(module))
+	if mod == "" {
+		mod = ModAPP
 	}
-	return slog.New(h)
+	return &Logger{
+		mgr:    m,
+		module: mod,
+	}
 }
 
 // Since returns all buffered entries with Seq > afterSeq, along with the latest sequence number.
@@ -222,8 +235,10 @@ func (m *Manager) record(e Entry) {
 
 	m.mu.Lock()
 	if len(m.entries) >= m.capacity {
-		// Drop oldest 10% to keep append amortized O(1).
-		drop := max(1, m.capacity/10)
+		drop := m.capacity / 10
+		if drop < 1 {
+			drop = 1
+		}
 		copy(m.entries, m.entries[drop:])
 		m.entries = m.entries[:len(m.entries)-drop]
 	}
@@ -265,34 +280,33 @@ func (m *Manager) writeFileLocked(ts time.Time, line string) {
 	_, _ = io.WriteString(m.file, line+"\n")
 }
 
-type handler struct {
+// Logger writes structured, centrally redacted events for a specific MiniACS module.
+type Logger struct {
 	mgr    *Manager
 	module string
-	attrs  []slog.Attr
-	group  string
 }
 
-func (h *handler) Enabled(_ context.Context, lvl slog.Level) bool {
-	return lvl >= h.mgr.Level()
-}
+func (l *Logger) Debug(msg string, args ...any) { l.log(LevelDebug, msg, args...) }
+func (l *Logger) Info(msg string, args ...any)  { l.log(LevelInfo, msg, args...) }
+func (l *Logger) Warn(msg string, args ...any)  { l.log(LevelWarn, msg, args...) }
+func (l *Logger) Error(msg string, args ...any) { l.log(LevelError, msg, args...) }
 
-func (h *handler) Handle(_ context.Context, r slog.Record) error {
-	mod := h.module
+func (l *Logger) log(lvl Level, msg string, args ...any) {
+	if l == nil || l.mgr == nil {
+		return
+	}
+	if lvl < l.mgr.Level() {
+		return
+	}
 	var kvParts []string
-
-	appendAttr := func(a slog.Attr) {
-		if a.Equal(slog.Attr{}) {
-			return
+	for i := 0; i < len(args); i += 2 {
+		key := fmt.Sprint(args[i])
+		var valStr string
+		if i+1 < len(args) {
+			valStr = fmt.Sprint(args[i+1])
+		} else {
+			valStr = ""
 		}
-		if a.Key == "module" && mod == "" {
-			mod = strings.ToUpper(a.Value.String())
-			return
-		}
-		key := a.Key
-		if h.group != "" {
-			key = h.group + "." + key
-		}
-		valStr := a.Value.String()
 		if security.IsSensitiveKey(key) {
 			valStr = security.RedactedPlaceholder
 		} else {
@@ -301,68 +315,22 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 		kvParts = append(kvParts, fmt.Sprintf("%s=%s", key, valStr))
 	}
 
-	for _, a := range h.attrs {
-		appendAttr(a)
-	}
-	r.Attrs(func(a slog.Attr) bool {
-		appendAttr(a)
-		return true
-	})
-
-	if mod == "" {
-		mod = ModAPP
-	}
-
-	ts := r.Time
-	if ts.IsZero() {
-		ts = time.Now()
-	}
-
-	h.mgr.record(Entry{
-		Time:   ts,
-		Level:  levelLabel(r.Level),
-		Module: mod,
-		Msg:    r.Message,
+	l.mgr.record(Entry{
+		Time:   time.Now(),
+		Level:  levelLabel(lvl),
+		Module: l.module,
+		Msg:    msg,
 		Attrs:  strings.Join(kvParts, " "),
 	})
-	return nil
 }
 
-func (h *handler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	cp := make([]slog.Attr, len(h.attrs)+len(attrs))
-	copy(cp, h.attrs)
-	copy(cp[len(h.attrs):], attrs)
-	return &handler{
-		mgr:    h.mgr,
-		module: h.module,
-		attrs:  cp,
-		group:  h.group,
-	}
-}
-
-func (h *handler) WithGroup(name string) slog.Handler {
-	if name == "" {
-		return h
-	}
-	g := name
-	if h.group != "" {
-		g = h.group + "." + name
-	}
-	return &handler{
-		mgr:    h.mgr,
-		module: h.module,
-		attrs:  h.attrs,
-		group:  g,
-	}
-}
-
-func levelLabel(lvl slog.Level) string {
+func levelLabel(lvl Level) string {
 	switch {
-	case lvl >= slog.LevelError:
+	case lvl >= LevelError:
 		return "ERROR"
-	case lvl >= slog.LevelWarn:
+	case lvl >= LevelWarn:
 		return "WARN"
-	case lvl >= slog.LevelInfo:
+	case lvl >= LevelInfo:
 		return "INFO"
 	default:
 		return "DEBUG"

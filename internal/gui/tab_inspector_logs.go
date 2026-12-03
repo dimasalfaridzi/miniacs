@@ -63,8 +63,8 @@ func newInspectorTab(a fyne.App, w fyne.Window, ctrl *app.Controller) *inspector
 	})
 
 	btnCopy := widget.NewButton("Copy Sanitized XML", func() {
-		if a != nil && a.Clipboard() != nil {
-			a.Clipboard().SetContent(t.xmlView.Text)
+		if w != nil && w.Clipboard() != nil {
+			w.Clipboard().SetContent(t.xmlView.Text)
 			dialog.ShowInformation("Copied", "Sanitized SOAP/XML copied to clipboard.", w)
 		}
 	})

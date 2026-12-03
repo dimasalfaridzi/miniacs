@@ -2,7 +2,6 @@ package logging
 
 import (
 	"bytes"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +17,7 @@ func TestCentralRedactionAndModules(t *testing.T) {
 
 	var buf bytes.Buffer
 	mgr := NewManager(Options{
-		Level:  slog.LevelDebug,
+		Level:  LevelDebug,
 		Stderr: &buf,
 	})
 	log := mgr.For(ModCWMP)
@@ -44,7 +43,7 @@ func TestCentralRedactionAndModules(t *testing.T) {
 func TestRingBufferAndFileLogging(t *testing.T) {
 	dir := t.TempDir()
 	mgr := NewManager(Options{
-		Level:      slog.LevelInfo,
+		Level:      LevelInfo,
 		EnableFile: true,
 		LogDir:     dir,
 		Capacity:   20,

@@ -14,8 +14,11 @@ import (
 
 	"miniacs/internal/app"
 	"miniacs/internal/config"
+	"miniacs/internal/device"
 	"miniacs/internal/dhcp"
 	"miniacs/internal/logging"
+	"miniacs/internal/security"
+	"miniacs/tests/simulator"
 )
 
 func freeTCPPort(t *testing.T) int {
@@ -131,5 +134,110 @@ func TestControllerLoopbackWithExternalCPESim(t *testing.T) {
 	finalSnap := ctrl.Snapshot()
 	if finalSnap.ACSStatus.State != dhcp.StateStopped || finalSnap.DNSStatus.State != dhcp.StateStopped {
 		t.Fatalf("expected services stopped, got acs=%s dns=%s", finalSnap.ACSStatus.State, finalSnap.DNSStatus.State)
+	}
+}
+
+func TestControllerSummonAndRevealSensitiveToggle(t *testing.T) {
+	acsPort := freeTCPPort(t)
+	dnsPort := freeDualPort(t)
+
+	cfg := config.Default()
+	cfg.Network.AdapterName = config.LoopbackAdapterName
+	cfg.DHCP.Enabled = false
+	cfg.DNS.Enabled = true
+	cfg.DNS.Port = dnsPort
+	cfg.ACS.Enabled = true
+	cfg.ACS.Port = acsPort
+	cfg.ACS.AutoReadManagementServer = false
+	cfg.Profiles[0].ACSURL = "http://summoned-acs.example.local:7547/"
+
+	logMgr := logging.NewManager(logging.Options{Level: logging.LevelDebug})
+	defer logMgr.Close()
+
+	ctrl := app.NewController(filepath.Join(t.TempDir(), "config.json"), cfg, logMgr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := ctrl.StartServices(ctx); err != nil {
+		t.Fatalf("StartServices: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = ctrl.StopServices(stopCtx)
+	}()
+
+	cpe := simulator.New(simulator.Options{
+		URL:                   fmt.Sprintf("http://127.0.0.1:%d/", acsPort),
+		Model:                 "tr181",
+		SerialNumber:          "SUMMON-01",
+		IncludeInformPassword: true,
+		ConnReqUser:           "labcr",
+		ConnReqPass:           "cr-secret-99",
+	})
+
+	doneCh := make(chan error, 1)
+	_, stopCR, err := cpe.StartConnReqListener(ctx, func(res *simulator.SessionResult, sErr error) {
+		if sErr != nil {
+			doneCh <- sErr
+			return
+		}
+		if res == nil || !res.Terminated {
+			doneCh <- fmt.Errorf("summoned session did not terminate cleanly: %+v", res)
+			return
+		}
+		doneCh <- nil
+	})
+	if err != nil {
+		t.Fatalf("StartConnReqListener: %v", err)
+	}
+	defer stopCR()
+
+	// Initial Inform registers CPE and ConnectionRequestURL.
+	if _, err := cpe.RunSession(ctx); err != nil {
+		t.Fatalf("initial RunSession: %v", err)
+	}
+
+	devKey := "001122-SimGateway-SUMMON-01"
+	snap := ctrl.Snapshot()
+	if snap.RevealSensitive {
+		t.Fatal("RevealSensitive must default to false")
+	}
+	pwEntry := snap.Devices[0].Params["Device.ManagementServer.Password"]
+	if pwEntry.DisplayValue(false) != security.RedactedPlaceholder || pwEntry.DisplayValue(true) != "example-sim-pw" {
+		t.Fatalf("unexpected password reveal behavior: masked=%q raw=%q", pwEntry.DisplayValue(false), pwEntry.DisplayValue(true))
+	}
+	ctrl.SetRevealSensitive(true)
+	if !ctrl.Snapshot().RevealSensitive {
+		t.Fatal("expected RevealSensitive=true after SetRevealSensitive(true)")
+	}
+	if !strings.Contains(snap.Inspector[0].DisplayPayload(true), "example-sim-pw") || strings.Contains(snap.Inspector[0].DisplayPayload(false), "example-sim-pw") {
+		t.Fatal("inspector DisplayPayload toggle mismatch")
+	}
+
+	// Switch to Provisioning mode, approve profile, and summon CPE via Digest Connection Request.
+	ctrl.SetMode(config.ModeProvisioning)
+	if err := ctrl.ApproveProvision(devKey, cfg.Profiles[0].ID); err != nil {
+		t.Fatalf("ApproveProvision: %v", err)
+	}
+	res, err := ctrl.TriggerConnectionRequest(ctx, devKey, "labcr", "cr-secret-99")
+	if err != nil || res.AuthUsed != "Digest" {
+		t.Fatalf("TriggerConnectionRequest failed: res=%+v err=%v", res, err)
+	}
+
+	select {
+	case sErr := <-doneCh:
+		if sErr != nil {
+			t.Fatalf("summoned session error: %v", sErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for summoned CWMP session")
+	}
+
+	dev, _ := ctrl.Registry().Get(devKey)
+	if dev.ProvisionStatus != device.ProvApplied {
+		t.Fatalf("expected ProvApplied after Summon, got %s", dev.ProvisionStatus)
+	}
+	if got, _ := cpe.Param("Device.ManagementServer.URL"); got.Value != "http://summoned-acs.example.local:7547/" {
+		t.Fatalf("CPE URL was not updated via Summon: %+v", got)
 	}
 }

@@ -37,8 +37,15 @@ func TestRegistryUpsertAndSecretRedaction(t *testing.T) {
 	if dev.HardwareVersion != "HW-1.0" || dev.SoftwareVersion != "SW-2.1" {
 		t.Fatalf("unexpected hw/sw versions: %+v", dev)
 	}
-	if got := dev.Params["InternetGatewayDevice.ManagementServer.Password"].Value; got != security.RedactedPlaceholder {
-		t.Fatalf("password must be redacted at ingest, got %q", got)
+	entry := dev.Params["InternetGatewayDevice.ManagementServer.Password"]
+	if entry.Value != security.RedactedPlaceholder {
+		t.Fatalf("password must be redacted by default, got %q", entry.Value)
+	}
+	if entry.DisplayValue(false) != security.RedactedPlaceholder {
+		t.Fatalf("DisplayValue(false) must be redacted, got %q", entry.DisplayValue(false))
+	}
+	if entry.DisplayValue(true) != "secret-cpe-pw" {
+		t.Fatalf("DisplayValue(true) must return raw value, got %q", entry.DisplayValue(true))
 	}
 
 	// Second Inform updates count and preserves FirstSeen.

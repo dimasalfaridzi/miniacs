@@ -3,8 +3,11 @@ package simulator
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"sort"
@@ -40,6 +43,8 @@ type Options struct {
 	IncludeInformPassword bool
 	AuthHeader            string
 	Timeout               time.Duration
+	ConnReqUser           string
+	ConnReqPass           string
 }
 
 // SessionResult summarizes one completed or interrupted simulated CWMP session.
@@ -102,6 +107,10 @@ func New(opts Options) *CPE {
 	p[root+"ManagementServer.PeriodicInformEnable"] = ParamEntry{Value: "1", Writable: true}
 	p[root+"ManagementServer.PeriodicInformInterval"] = ParamEntry{Value: "300", Writable: true}
 	p[root+"ManagementServer.ConnectionRequestURL"] = ParamEntry{Value: "http://192.168.77.100:7547/cr", Writable: false}
+	if opts.ConnReqUser != "" {
+		p[root+"ManagementServer.ConnectionRequestUsername"] = ParamEntry{Value: opts.ConnReqUser, Writable: true}
+		p[root+"ManagementServer.ConnectionRequestPassword"] = ParamEntry{Value: opts.ConnReqPass, Writable: true}
+	}
 	p[root+"ManagementServer.ParameterKey"] = ParamEntry{Value: "", Writable: false}
 
 	cli := &http.Client{Timeout: opts.Timeout}
@@ -138,6 +147,81 @@ func (c *CPE) SetDropAfter(n int) {
 	c.mu.Lock()
 	c.opts.DropAfter = n
 	c.mu.Unlock()
+}
+
+// StartConnReqListener starts an HTTP Connection Request endpoint on 127.0.0.1:0,
+// updates ManagementServer.ConnectionRequestURL, and triggers a "6 CONNECTION REQUEST"
+// Inform session when summoned (with HTTP Digest MD5 authentication if configured).
+func (c *CPE) StartConnReqListener(ctx context.Context, onTriggered func(*SessionResult, error)) (string, func(), error) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	crURL := fmt.Sprintf("http://%s/cr", ln.Addr().String())
+	c.mu.Lock()
+	c.params[c.root+"ManagementServer.ConnectionRequestURL"] = ParamEntry{Value: crURL, Writable: false}
+	c.mu.Unlock()
+
+	const realm = "SimCPE"
+	const nonce = "simnonce123456"
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c.mu.RLock()
+			u := c.opts.ConnReqUser
+			p := c.opts.ConnReqPass
+			c.mu.RUnlock()
+			if u != "" {
+				auth := r.Header.Get("Authorization")
+				if !verifyDigestMD5(auth, r.Method, r.URL.RequestURI(), u, p, realm, nonce) {
+					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Digest realm="%s", qop="auth", nonce="%s", algorithm=MD5`, realm, nonce))
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+			go func() {
+				c.SetEvents([]string{"6 CONNECTION REQUEST"})
+				res, err := c.RunSession(ctx)
+				if onTriggered != nil {
+					onTriggered(res, err)
+				}
+			}()
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	stop := func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}
+	return crURL, stop, nil
+}
+
+func verifyDigestMD5(authHeader, method, uri, user, pass, realm, nonce string) bool {
+	if !strings.HasPrefix(authHeader, "Digest ") {
+		return false
+	}
+	kv := make(map[string]string)
+	for _, part := range strings.Split(authHeader[len("Digest "):], ",") {
+		eq := strings.IndexByte(part, '=')
+		if eq < 0 {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(part[:eq]))
+		v := strings.Trim(strings.TrimSpace(part[eq+1:]), `"`)
+		kv[k] = v
+	}
+	if kv["username"] != user || kv["nonce"] != nonce {
+		return false
+	}
+	h := func(s string) string {
+		sum := md5.Sum([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+	ha1 := h(fmt.Sprintf("%s:%s:%s", user, realm, pass))
+	ha2 := h(fmt.Sprintf("%s:%s", method, uri))
+	expected := h(fmt.Sprintf("%s:%s:%s:%s:%s:%s", ha1, nonce, kv["nc"], kv["cnonce"], kv["qop"], ha2))
+	return kv["response"] == expected
 }
 
 // RunSession executes one CWMP session starting with Inform and ending on HTTP 204 or DropAfter.

@@ -1,9 +1,11 @@
 package gui
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -21,10 +23,12 @@ type devicesTab struct {
 	w    fyne.Window
 	ctrl *app.Controller
 
-	devices  []device.Device
-	sortCol  int
-	sortDesc bool
-	table    *widget.Table
+	devices        []device.Device
+	sortCol        int
+	sortDesc       bool
+	table          *widget.Table
+	chkReveal      *widget.Check
+	suppressReveal bool
 }
 
 func newDevicesTab(w fyne.Window, ctrl *app.Controller) *devicesTab {
@@ -34,6 +38,14 @@ func newDevicesTab(w fyne.Window, ctrl *app.Controller) *devicesTab {
 		sortCol:  7, // Last Seen descending by default
 		sortDesc: true,
 	}
+
+	t.chkReveal = widget.NewCheck("Show Sensitive Values", func(checked bool) {
+		if t.suppressReveal {
+			return
+		}
+		ctrl.SetRevealSensitive(checked)
+	})
+	t.chkReveal.SetChecked(ctrl.RevealSensitive())
 
 	headers := []string{"Manufacturer", "Product Class", "Serial Number", "OUI", "IP Address", "CWMP", "Last Inform Event", "Last Seen", "Provision Status"}
 	widths := []float32{110, 110, 120, 65, 110, 55, 145, 95, 160}
@@ -118,12 +130,18 @@ func newDevicesTab(w fyne.Window, ctrl *app.Controller) *devicesTab {
 		}
 	}
 
-	hint := widget.NewLabel("Click a column header to sort. Select a row to inspect device identity, events, cached parameters, and queue read-only RPCs.")
-	t.root = container.NewBorder(hint, nil, nil, nil, wrapCard("Detected CPE Devices", t.table))
+	hint := widget.NewLabel("Click a column header to sort. Select a row to inspect parameters, trigger Connection Request (Summon), or queue read-only RPCs.")
+	topBar := container.NewBorder(nil, nil, nil, t.chkReveal, hint)
+	t.root = container.NewBorder(topBar, nil, nil, nil, wrapCard("Detected CPE Devices", t.table))
 	return t
 }
 
 func (t *devicesTab) refresh(snap app.DashboardSnapshot) {
+	if t.chkReveal.Checked != snap.RevealSensitive {
+		t.suppressReveal = true
+		t.chkReveal.SetChecked(snap.RevealSensitive)
+		t.suppressReveal = false
+	}
 	t.devices = append([]device.Device(nil), snap.Devices...)
 	t.sortDevices()
 	t.table.Refresh()
@@ -167,11 +185,15 @@ func (t *devicesTab) showDeviceDetail(d device.Device) {
 	for _, ev := range d.LastEvents {
 		evLines = append(evLines, fmt.Sprintf("%s (%s)", ev, cwmp.DescribeEventCode(ev)))
 	}
+	crURL := d.ConnectionRequestURL
+	if crURL == "" {
+		crURL = "(not reported)"
+	}
 	infoText := fmt.Sprintf(
 		"Device Key: %s\nManufacturer: %s (OUI: %s)\nProduct Class: %s | Serial: %s\nData Model: %s | CWMP: %s (%s)\nIP Address: %s\nHardware: %s | Software: %s\nConnectionRequestURL: %s\nProvisioningCode: %s\nInform Count: %d | First Seen: %s | Last Seen: %s\nLast Events: %s\nProvisioning Status: %s (%s)",
 		d.Key, d.Manufacturer, d.OUI, d.ProductClass, d.SerialNumber,
 		d.DataModel, d.CWMPVersion, d.CWMPNamespace, d.IPAddress,
-		d.HardwareVersion, d.SoftwareVersion, d.ConnectionRequestURL, d.ProvisioningCode,
+		d.HardwareVersion, d.SoftwareVersion, crURL, d.ProvisioningCode,
 		d.InformCount, d.FirstSeen.Format("2006-01-02 15:04:05"), d.LastSeen.Format("2006-01-02 15:04:05"),
 		strings.Join(evLines, "; "), d.ProvisionStatus, d.ProvisionNote,
 	)
@@ -186,23 +208,82 @@ func (t *devicesTab) showDeviceDetail(d device.Device) {
 		paramNames = append(paramNames, k)
 	}
 	sort.Strings(paramNames)
-	var pLines []string
-	for _, k := range paramNames {
-		e := d.Params[k]
-		writ := "?"
-		if e.Writable != nil {
-			if *e.Writable {
-				writ = "W"
-			} else {
-				writ = "R"
+
+	selectedRow := -1
+	var paramTable *widget.Table
+	paramTable = simpleTable([]string{"Parameter Name", "R/W", "Value"}, []float32{360, 45, 320}, func() [][]string {
+		reveal := t.ctrl.RevealSensitive()
+		rows := make([][]string, len(paramNames))
+		for i, k := range paramNames {
+			e := d.Params[k]
+			writ := "?"
+			if e.Writable != nil {
+				if *e.Writable {
+					writ = "W"
+				} else {
+					writ = "R"
+				}
 			}
+			rows[i] = []string{k, writ, e.DisplayValue(reveal)}
 		}
-		pLines = append(pLines, fmt.Sprintf("[%s] %s = %s", writ, k, e.Value))
+		return rows
+	}, func(row int) {
+		selectedRow = row
+	})
+
+	chkModalReveal := widget.NewCheck("Show Sensitive Values", func(checked bool) {
+		t.ctrl.SetRevealSensitive(checked)
+		paramTable.Refresh()
+	})
+	chkModalReveal.SetChecked(t.ctrl.RevealSensitive())
+
+	btnCopyParam := widget.NewButton("Copy Selected Value", func() {
+		if selectedRow < 0 || selectedRow >= len(paramNames) {
+			dialog.ShowInformation("Select Parameter", "Click a parameter row first.", t.w)
+			return
+		}
+		name := paramNames[selectedRow]
+		val := d.Params[name].DisplayValue(t.ctrl.RevealSensitive())
+		if t.w != nil && t.w.Clipboard() != nil {
+			t.w.Clipboard().SetContent(val)
+			dialog.ShowInformation("Copied", fmt.Sprintf("Copied value of %s to clipboard.", name), t.w)
+		}
+	})
+
+	// Summon (TR-069 Connection Request) controls
+	defUser, defPass := d.ConnectionRequestCreds()
+	crUser := widget.NewEntry()
+	crUser.SetPlaceHolder("ConnectionRequestUsername (optional)")
+	crUser.SetText(defUser)
+	crPass := widget.NewPasswordEntry()
+	crPass.SetPlaceHolder("ConnectionRequestPassword (optional)")
+	crPass.SetText(defPass)
+	chkShowCRPass := widget.NewCheck("Show", func(show bool) {
+		crPass.Password = !show
+		crPass.Refresh()
+	})
+	btnSummon := widget.NewButton("Summon CPE (Connection Request)", func() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			res, err := t.ctrl.TriggerConnectionRequest(ctx, d.Key, strings.TrimSpace(crUser.Text), crPass.Text)
+			if err != nil {
+				dialog.ShowError(err, t.w)
+				return
+			}
+			dialog.ShowInformation("Connection Request Sent",
+				fmt.Sprintf("CPE responded HTTP %d (auth=%s, %s).\nWatch Devices / CWMP Inspector for the CPE's 6 CONNECTION REQUEST Inform.",
+					res.StatusCode, res.AuthUsed, res.Latency.Round(time.Millisecond)), t.w)
+		}()
+	})
+	btnSummon.Importance = widget.HighImportance
+	if d.ConnectionRequestURL == "" {
+		btnSummon.Disable()
 	}
-	paramsBox := widget.NewMultiLineEntry()
-	paramsBox.SetText(strings.Join(pLines, "\n"))
-	paramsBox.Disable()
-	paramsBox.SetMinRowsVisible(10)
+
+	summonBar := container.NewVBox(
+		container.NewGridWithColumns(3, crUser, container.NewBorder(nil, nil, nil, chkShowCRPass, crPass), btnSummon),
+	)
 
 	pathEntry := widget.NewEntry()
 	rootPrefix := d.DataModel.RootPrefix()
@@ -234,13 +315,12 @@ func (t *devicesTab) showDeviceDetail(d device.Device) {
 	})
 
 	rpcBar := container.NewBorder(nil, nil, widget.NewLabel("Path:"), container.NewHBox(btnGPV, btnGPN, btnRPC), pathEntry)
-	content := container.NewBorder(
-		infoBox,
-		rpcBar,
-		nil, nil,
-		wrapCard("Cached Parameters (Sensitive Values Redacted)", paramsBox),
-	)
+	paramHeader := container.NewHBox(makeSectionHeader("Cached Parameters"), widget.NewSeparator(), chkModalReveal, btnCopyParam)
+	paramPanel := container.NewBorder(paramHeader, nil, nil, nil, paramTable)
+	bottom := container.NewVBox(wrapCard("Summon (TR-069 Connection Request)", summonBar), rpcBar)
+
+	content := container.NewBorder(infoBox, bottom, nil, nil, paramPanel)
 	dlg := dialog.NewCustom("Device Details — "+d.Key, "Close", content, t.w)
-	dlg.Resize(fyne.NewSize(820, 560))
+	dlg.Resize(fyne.NewSize(880, 640))
 	dlg.Show()
 }

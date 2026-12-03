@@ -1,9 +1,11 @@
 package gui
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -41,6 +43,7 @@ type provisioningTab struct {
 	previewRows  []provision.PreviewRow
 	previewTable *widget.Table
 	btnApprove   *widget.Button
+	btnSummon    *widget.Button
 
 	tasks       []queue.Task
 	taskSel     int
@@ -196,6 +199,26 @@ func newProvisioningTab(w fyne.Window, ctrl *app.Controller) *provisioningTab {
 	})
 	t.btnApprove.Importance = widget.HighImportance
 
+	t.btnSummon = widget.NewButton("Summon CPE", func() {
+		devKey := t.deviceSelect.Selected
+		if devKey == "" {
+			dialog.ShowError(fmt.Errorf("select a target CPE first"), w)
+			return
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			res, err := ctrl.TriggerConnectionRequest(ctx, devKey, "", "")
+			if err != nil {
+				dialog.ShowError(err, w)
+				return
+			}
+			dialog.ShowInformation("Connection Request Sent",
+				fmt.Sprintf("Summoned %s (HTTP %d, auth=%s, %s).",
+					devKey, res.StatusCode, res.AuthUsed, res.Latency.Round(time.Millisecond)), w)
+		}()
+	})
+
 	t.taskTable = simpleTable([]string{"Task ID", "Device", "Kind", "Status", "Retries", "Result"}, []float32{85, 130, 110, 80, 55, 220}, func() [][]string {
 		rows := make([][]string, len(t.tasks))
 		for i, tk := range t.tasks {
@@ -247,7 +270,7 @@ func newProvisioningTab(w fyne.Window, ctrl *app.Controller) *provisioningTab {
 	)
 
 	previewBox := container.NewBorder(
-		container.NewBorder(nil, nil, widget.NewLabel("Target CPE:"), t.btnApprove, t.deviceSelect),
+		container.NewBorder(nil, nil, widget.NewLabel("Target CPE:"), container.NewHBox(t.btnApprove, t.btnSummon), t.deviceSelect),
 		nil, nil, nil,
 		t.previewTable,
 	)

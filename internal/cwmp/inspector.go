@@ -8,7 +8,8 @@ import (
 	"miniacs/internal/security"
 )
 
-// InspectorEntry represents a sanitized inbound or outbound CWMP SOAP exchange.
+// InspectorEntry represents an inbound or outbound CWMP SOAP exchange.
+// Payload is always redacted; RawPayload is retained in memory for explicit operator reveal.
 type InspectorEntry struct {
 	Seq        uint64
 	Time       time.Time
@@ -19,6 +20,15 @@ type InspectorEntry struct {
 	CWMPID     string
 	RemoteAddr string
 	Payload    string
+	RawPayload string
+}
+
+// DisplayPayload returns the raw XML when reveal is true, otherwise the redacted XML.
+func (e InspectorEntry) DisplayPayload(reveal bool) string {
+	if reveal && e.RawPayload != "" {
+		return e.RawPayload
+	}
+	return e.Payload
 }
 
 // Inspector stores a bounded ring buffer of sanitized CWMP SOAP messages.
@@ -44,11 +54,14 @@ func NewInspector(capacity int) *Inspector {
 	}
 }
 
-// Record sanitizes payload via security.RedactXML/RedactString and appends to the ring buffer.
+// Record stores both redacted and raw payloads in the in-memory ring buffer.
+// Redacted Payload is always the default view; RawPayload is only shown when reveal is toggled.
 func (i *Inspector) Record(deviceKey, direction string, httpStatus int, method, cwmpID, remoteAddr string, rawPayload []byte) InspectorEntry {
 	var redacted string
+	var raw string
 	if len(rawPayload) > 0 {
 		redacted = string(security.RedactXML(rawPayload))
+		raw = string(rawPayload)
 	}
 	entry := InspectorEntry{
 		Seq:        i.seq.Add(1),
@@ -60,6 +73,7 @@ func (i *Inspector) Record(deviceKey, direction string, httpStatus int, method, 
 		CWMPID:     security.RedactString(cwmpID),
 		RemoteAddr: remoteAddr,
 		Payload:    redacted,
+		RawPayload: raw,
 	}
 
 	i.mu.Lock()

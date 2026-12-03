@@ -19,10 +19,13 @@ type inspectorTab struct {
 	root fyne.CanvasObject
 	ctrl *app.Controller
 
-	entries  []cwmp.InspectorEntry
-	selected int
-	table    *widget.Table
-	xmlView  *widget.Entry
+	entries        []cwmp.InspectorEntry
+	selected       int
+	table          *widget.Table
+	xmlView        *widget.Entry
+	chkReveal      *widget.Check
+	suppressReveal bool
+	btnCopy        *widget.Button
 }
 
 func newInspectorTab(a fyne.App, w fyne.Window, ctrl *app.Controller) *inspectorTab {
@@ -33,6 +36,27 @@ func newInspectorTab(a fyne.App, w fyne.Window, ctrl *app.Controller) *inspector
 	}
 	t.xmlView.Disable()
 	t.xmlView.Wrapping = fyne.TextWrapOff
+
+	t.btnCopy = widget.NewButton("Copy Sanitized XML", func() {
+		if w != nil && w.Clipboard() != nil {
+			w.Clipboard().SetContent(t.xmlView.Text)
+			kind := "Sanitized"
+			if ctrl.RevealSensitive() {
+				kind = "Raw (unredacted)"
+			}
+			dialog.ShowInformation("Copied", kind+" SOAP/XML copied to clipboard.", w)
+		}
+	})
+
+	t.chkReveal = widget.NewCheck("Show Sensitive Values", func(checked bool) {
+		if t.suppressReveal {
+			return
+		}
+		ctrl.SetRevealSensitive(checked)
+		t.updateCopyLabel(checked)
+		t.renderSelectedPayload()
+	})
+	t.chkReveal.SetChecked(ctrl.RevealSensitive())
 
 	t.table = simpleTable([]string{"Time", "Device", "Direction", "HTTP", "CWMP Method", "CWMP ID"}, []float32{80, 145, 90, 50, 165, 110}, func() [][]string {
 		rows := make([][]string, len(t.entries))
@@ -54,29 +78,19 @@ func newInspectorTab(a fyne.App, w fyne.Window, ctrl *app.Controller) *inspector
 			return
 		}
 		t.selected = idx
-		e := t.entries[idx]
-		pretty := security.PrettyXML([]byte(e.Payload))
-		if pretty == "" {
-			pretty = "(empty HTTP body)"
-		}
-		t.xmlView.SetText(pretty)
+		t.renderSelectedPayload()
 	})
 
-	btnCopy := widget.NewButton("Copy Sanitized XML", func() {
-		if w != nil && w.Clipboard() != nil {
-			w.Clipboard().SetContent(t.xmlView.Text)
-			dialog.ShowInformation("Copied", "Sanitized SOAP/XML copied to clipboard.", w)
-		}
-	})
 	btnClear := widget.NewButton("Clear Inspector", func() {
 		ctrl.Inspector().Clear()
 		t.entries = nil
+		t.selected = -1
 		t.xmlView.SetText("")
 		t.table.Refresh()
 	})
 
 	detailCard := container.NewBorder(
-		container.NewHBox(makeSectionHeader("Sanitized SOAP / XML Payload"), widget.NewSeparator(), btnCopy, btnClear),
+		container.NewHBox(makeSectionHeader("SOAP / XML Payload"), widget.NewSeparator(), t.chkReveal, t.btnCopy, btnClear),
 		nil, nil, nil,
 		t.xmlView,
 	)
@@ -87,7 +101,35 @@ func newInspectorTab(a fyne.App, w fyne.Window, ctrl *app.Controller) *inspector
 	return t
 }
 
+func (t *inspectorTab) updateCopyLabel(reveal bool) {
+	if reveal {
+		t.btnCopy.SetText("Copy Raw XML")
+	} else {
+		t.btnCopy.SetText("Copy Sanitized XML")
+	}
+}
+
+func (t *inspectorTab) renderSelectedPayload() {
+	if t.selected < 0 || t.selected >= len(t.entries) {
+		return
+	}
+	e := t.entries[t.selected]
+	payload := e.DisplayPayload(t.ctrl.RevealSensitive())
+	pretty := security.PrettyXML([]byte(payload))
+	if pretty == "" {
+		pretty = "(empty HTTP body)"
+	}
+	t.xmlView.SetText(pretty)
+}
+
 func (t *inspectorTab) refresh(snap app.DashboardSnapshot) {
+	if t.chkReveal.Checked != snap.RevealSensitive {
+		t.suppressReveal = true
+		t.chkReveal.SetChecked(snap.RevealSensitive)
+		t.suppressReveal = false
+		t.updateCopyLabel(snap.RevealSensitive)
+		t.renderSelectedPayload()
+	}
 	if len(snap.Inspector) != len(t.entries) {
 		t.entries = snap.Inspector
 		t.table.Refresh()

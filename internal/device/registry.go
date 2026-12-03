@@ -47,11 +47,20 @@ const (
 	ProvTimeout          ProvisionStatus = "Timeout"
 )
 
-// ParamEntry caches a device parameter's redacted value and writability.
+// ParamEntry caches a device parameter's redacted value, in-memory raw value, and writability.
 type ParamEntry struct {
 	Value    string
+	RawValue string
 	Writable *bool
 	Updated  time.Time
+}
+
+// DisplayValue returns RawValue when reveal is true, otherwise the redacted Value.
+func (e ParamEntry) DisplayValue(reveal bool) string {
+	if reveal {
+		return e.RawValue
+	}
+	return e.Value
 }
 
 // Device holds identity, capability, and cached parameter metadata for one CPE.
@@ -103,6 +112,19 @@ type ParamUpdate struct {
 type ParamMeta struct {
 	Name     string
 	Writable bool
+}
+
+// ConnectionRequestCreds returns any cached ConnectionRequestUsername and ConnectionRequestPassword
+// retained in memory for this device.
+func (d Device) ConnectionRequestCreds() (user, pass string) {
+	for k, e := range d.Params {
+		if strings.HasSuffix(k, ".ManagementServer.ConnectionRequestUsername") {
+			user = e.RawValue
+		} else if strings.HasSuffix(k, ".ManagementServer.ConnectionRequestPassword") {
+			pass = e.RawValue
+		}
+	}
+	return user, pass
 }
 
 // MakeKey constructs the canonical device identifier OUI-ProductClass-Serial.
@@ -282,6 +304,7 @@ func (r *Registry) ingestParamsLocked(d *Device, params []ParamUpdate, now time.
 		detectModelFromName(d, name)
 
 		val := p.Value
+		rawVal := p.Value
 		if security.IsSensitiveKey(name) {
 			val = security.RedactedPlaceholder
 		} else {
@@ -290,6 +313,7 @@ func (r *Registry) ingestParamsLocked(d *Device, params []ParamUpdate, now time.
 
 		entry := d.Params[name]
 		entry.Value = val
+		entry.RawValue = rawVal
 		entry.Updated = now
 		d.Params[name] = entry
 

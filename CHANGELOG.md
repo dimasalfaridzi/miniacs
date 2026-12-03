@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0-win7] - 2026-12-03
+
+### Added
+- Outbound TR-069 **Connection Request ("Summon")** client (`internal/cwmp/connreq.go`) with HTTP Digest (`MD5` / `SHA-256`) and Basic authentication, strictly scoped to the isolated provisioning subnet.
+- **Summon CPE** buttons in the Devices details dialog and Provisioning tab.
+- **Show Sensitive Values** toggle (default OFF / redacted) in Devices and CWMP Inspector tabs, retaining raw in-memory parameter/XML values for operator inspection and clipboard copy while keeping structured logs and DPAPI config redacted/encrypted.
+
 ## [1.0.0-win7] - 2026-12-03
 
 ### Changed (Windows 7 SP1 x64 Compatibility Branch)

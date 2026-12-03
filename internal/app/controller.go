@@ -25,6 +25,7 @@ import (
 // DashboardSnapshot holds thread-safe state snapshots rendered by the GUI ticker.
 type DashboardSnapshot struct {
 	Mode            config.OperatingMode
+	RevealSensitive bool
 	Elevated        bool
 	Config          config.Config
 	Adapters        []network.Adapter
@@ -45,28 +46,29 @@ type DashboardSnapshot struct {
 // Controller orchestrates MiniACS configuration, isolated network services, CWMP sessions,
 // device registry, task queue, and approved provisioning.
 type Controller struct {
-	mu           sync.RWMutex
-	cfgPath      string
-	cfg          config.Config
-	mode         config.OperatingMode
-	logMgr       *logging.Manager
-	appLog       *logging.Logger
-	netLog       *logging.Logger
-	dhcpLog      *logging.Logger
-	dnsLog       *logging.Logger
-	httpLog      *logging.Logger
-	cwmpLog      *logging.Logger
-	sessLog      *logging.Logger
-	provLog      *logging.Logger
-	queueLog     *logging.Logger
-	secLog       *logging.Logger
-	configurator *network.Configurator
-	adapters     []network.Adapter
-	registry     *device.Registry
-	queue        *queue.Queue
-	inspector    *cwmp.Inspector
-	history      *provision.HistoryStore
-	sessions     *cwmp.SessionManager
+	mu              sync.RWMutex
+	cfgPath         string
+	cfg             config.Config
+	mode            config.OperatingMode
+	revealSensitive bool
+	logMgr          *logging.Manager
+	appLog          *logging.Logger
+	netLog          *logging.Logger
+	dhcpLog         *logging.Logger
+	dnsLog          *logging.Logger
+	httpLog         *logging.Logger
+	cwmpLog         *logging.Logger
+	sessLog         *logging.Logger
+	provLog         *logging.Logger
+	queueLog        *logging.Logger
+	secLog          *logging.Logger
+	configurator    *network.Configurator
+	adapters        []network.Adapter
+	registry        *device.Registry
+	queue           *queue.Queue
+	inspector       *cwmp.Inspector
+	history         *provision.HistoryStore
+	sessions        *cwmp.SessionManager
 
 	dhcpSvc *dhcp.Service
 	dnsSvc  *dns.Service
@@ -163,6 +165,71 @@ func (c *Controller) SetMode(m config.OperatingMode) {
 	if prev != m {
 		c.appLog.Warn("Operating mode changed", "from", string(prev), "to", string(m))
 	}
+}
+
+// RevealSensitive reports whether sensitive cached values and inspector XML are shown unmasked in the UI.
+func (c *Controller) RevealSensitive() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.revealSensitive
+}
+
+// SetRevealSensitive toggles in-memory display of sensitive values in Devices and CWMP Inspector.
+// Structured logs and persisted config files remain redacted/encrypted regardless of this toggle.
+func (c *Controller) SetRevealSensitive(reveal bool) {
+	c.mu.Lock()
+	prev := c.revealSensitive
+	c.revealSensitive = reveal
+	c.mu.Unlock()
+	if prev != reveal {
+		c.secLog.Warn("Sensitive value visibility toggled", "reveal", reveal)
+	}
+}
+
+// TriggerConnectionRequest sends an isolated HTTP Connection Request ("Summon") to deviceKey's
+// ConnectionRequestURL. Empty username/password fall back to cached device credentials if present.
+func (c *Controller) TriggerConnectionRequest(ctx context.Context, deviceKey, username, password string) (*cwmp.ConnReqResult, error) {
+	dev, ok := c.registry.Get(deviceKey)
+	if !ok {
+		return nil, fmt.Errorf("device %q not found", deviceKey)
+	}
+	if strings.TrimSpace(dev.ConnectionRequestURL) == "" {
+		return nil, fmt.Errorf("device %s has not reported a ConnectionRequestURL", deviceKey)
+	}
+
+	if username == "" && password == "" {
+		username, password = dev.ConnectionRequestCreds()
+	}
+
+	cfg := c.Config()
+	var allowed netip.Prefix
+	if cfg.Network.AdapterName == config.LoopbackAdapterName {
+		allowed = netip.MustParsePrefix("127.0.0.0/8")
+	} else {
+		bindIP, err := netip.ParseAddr(cfg.EffectiveBindIP())
+		if err != nil {
+			return nil, fmt.Errorf("invalid local IP: %w", err)
+		}
+		plen, ok := config.ParseSubnetMask(cfg.Network.SubnetMask)
+		if !ok {
+			return nil, fmt.Errorf("invalid subnet mask %q", cfg.Network.SubnetMask)
+		}
+		allowed = netip.PrefixFrom(bindIP, plen).Masked()
+	}
+
+	res, err := cwmp.TriggerConnectionRequest(ctx, cwmp.ConnReqOptions{
+		URL:           dev.ConnectionRequestURL,
+		Username:      username,
+		Password:      password,
+		AllowedSubnet: allowed,
+		Timeout:       5 * time.Second,
+	})
+	if err != nil {
+		c.cwmpLog.Warn("Connection Request failed", "device", deviceKey, "url", dev.ConnectionRequestURL, "error", err)
+		return res, err
+	}
+	c.cwmpLog.Info("Connection Request triggered", "device", deviceKey, "url", dev.ConnectionRequestURL, "status", res.StatusCode, "auth", res.AuthUsed)
+	return res, nil
 }
 
 // RefreshAdapters re-enumerates Windows network adapters plus the synthetic loopback option.
@@ -536,6 +603,7 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 	c.mu.RLock()
 	cfg := c.cfg
 	mode := c.mode
+	reveal := c.revealSensitive
 	adapters := append([]network.Adapter(nil), c.adapters...)
 	dhcpSvc := c.dhcpSvc
 	dnsSvc := c.dnsSvc
@@ -564,6 +632,7 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 
 	return DashboardSnapshot{
 		Mode:            mode,
+		RevealSensitive: reveal,
 		Elevated:        security.IsElevated(),
 		Config:          cfg,
 		Adapters:        adapters,

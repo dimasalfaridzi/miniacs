@@ -23,7 +23,7 @@
 ### Supported CWMP Namespaces & RPCs
 
 - Dynamically detects `urn:dslforum-org:cwmp-1-0` through `1-4` and echoes the CPE's own CWMP namespace in replies.
-- Inbound/Outbound RPCs: `Inform` / `InformResponse`, `GetRPCMethods` / `GetRPCMethodsResponse`, `GetParameterNames` / `GetParameterNamesResponse`, `GetParameterValues` / `GetParameterValuesResponse`, `SetParameterValues` / `SetParameterValuesResponse`, `TransferComplete` / `TransferCompleteResponse`, and `SOAP/CWMP Fault`.
+- Inbound/Outbound RPCs: `Inform` / `InformResponse`, `GetRPCMethods` / `GetRPCMethodsResponse`, `GetParameterNames` / `GetParameterNamesResponse`, `GetParameterValues` / `GetParameterValuesResponse`, `SetParameterValues` / `SetParameterValuesResponse`, `AddObject` / `AddObjectResponse`, `DeleteObject` / `DeleteObjectResponse`, `Reboot` / `RebootResponse`, `FactoryReset` / `FactoryResetResponse`, `Download` / `DownloadResponse`, `TransferComplete` / `TransferCompleteResponse`, and `SOAP/CWMP Fault`.
 - Recognizes standard event codes (`0 BOOTSTRAP` through `8 DIAGNOSTICS COMPLETE`, `M Reboot`, and `X ...` vendor events).
 
 ### Session Flow (Cookie & Cookie-Less CPEs)
@@ -48,6 +48,6 @@
 
 ## Implementation Status
 
-- **Implemented & Tested**: All CWMP RPCs, SOAP namespace negotiation, cookie & cookie-less session management, TR-098 (`InternetGatewayDevice.ManagementServer.*`) and TR-181 (`Device.ManagementServer.*`) provisioning sequence, outbound TR-069 Connection Request (`Summon` HTTP GET with Digest MD5/SHA-256 & Basic auth scoped to the isolated subnet), DHCPv4 packet handler, and UDP/TCP DNS responder.
-- **Implemented, Needs Hardware Validation**: Physical CPE interoperability across vendor-specific firmware quirks and Connection Request listeners on a live isolated Ethernet link.
-- **Not Implemented**: `Reboot`, `Download`, `FactoryReset`, TLS/HTTPS CWMP.
+- **Implemented & Tested**: All TR-069 ACS RPCs (`Inform`, `GetRPCMethods`, `GetParameterNames`, `GetParameterValues`, `SetParameterValues`, `AddObject`, `DeleteObject`, `Reboot`, `FactoryReset`, `Download`, `TransferComplete`), SOAP namespace negotiation, isolated `/files/` HTTP staging, cookie & cookie-less session management, TR-098 and TR-181 provisioning sequence, outbound TR-069 Connection Request (`Summon` HTTP GET with Digest MD5/SHA-256 & Basic auth scoped to the isolated subnet), DHCPv4 packet handler, and UDP/TCP DNS responder.
+- **Implemented, Needs Hardware Validation**: Physical CPE interoperability across vendor-specific firmware quirks, Connection Request listeners, and firmware/config file transfers on a live isolated Ethernet link.
+- **Not Implemented**: TLS/HTTPS CWMP, `Upload` / `ScheduleInform`.

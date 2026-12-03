@@ -58,11 +58,15 @@ type SessionResult struct {
 
 // CPE simulates a TR-069 client device in memory.
 type CPE struct {
-	mu     sync.RWMutex
-	opts   Options
-	root   string
-	params map[string]ParamEntry
-	client *http.Client
+	mu             sync.RWMutex
+	opts           Options
+	root           string
+	params         map[string]ParamEntry
+	lastInstance   map[string]uint32
+	DownloadedData []byte
+	RebootCount    int
+	ResetCount     int
+	client         *http.Client
 }
 
 // New creates a synthetic CPE pre-populated with TR-098 or TR-181 parameters.
@@ -112,6 +116,9 @@ func New(opts Options) *CPE {
 		p[root+"ManagementServer.ConnectionRequestPassword"] = ParamEntry{Value: opts.ConnReqPass, Writable: true}
 	}
 	p[root+"ManagementServer.ParameterKey"] = ParamEntry{Value: "", Writable: false}
+	if !strings.EqualFold(opts.Model, "tr098") {
+		p[root+"Cellular.Interface.1.X_NRCellLocked."] = ParamEntry{Value: "", Writable: true}
+	}
 
 	cli := &http.Client{Timeout: opts.Timeout}
 	if !opts.NoCookies {
@@ -120,10 +127,11 @@ func New(opts Options) *CPE {
 	}
 
 	return &CPE{
-		opts:   opts,
-		root:   root,
-		params: p,
-		client: cli,
+		opts:         opts,
+		root:         root,
+		params:       p,
+		lastInstance: make(map[string]uint32),
+		client:       cli,
 	}
 }
 
@@ -464,6 +472,86 @@ func (c *CPE) handleACSRPC(env *cwmp.ParsedEnvelope) []byte {
   <soap-env:Header><cwmp:ID soap-env:mustUnderstand="1">%s</cwmp:ID></soap-env:Header>
   <soap-env:Body><cwmp:SetParameterValuesResponse><Status>%d</Status></cwmp:SetParameterValuesResponse></soap-env:Body>
 </soap-env:Envelope>`, ns, id, c.opts.SPVStatus))
+
+	case "AddObject":
+		if env.AddObjectReq == nil {
+			return cwmp.BuildFault(ns, id, "Client", "CWMP Fault", 9003, "Invalid arguments")
+		}
+		parent := env.AddObjectReq.ObjectName
+		parentEntry, ok := c.params[parent]
+		if !ok || !parentEntry.Writable {
+			return cwmp.BuildFault(ns, id, "Client", "CWMP Fault", 9005, "Invalid or non-writable object: "+parent)
+		}
+		c.lastInstance[parent]++
+		inst := c.lastInstance[parent]
+		instPrefix := fmt.Sprintf("%s%d.", parent, inst)
+		c.params[instPrefix] = ParamEntry{Value: "", Writable: true}
+		c.params[instPrefix+"CellID"] = ParamEntry{Value: "", Writable: true}
+		c.params[instPrefix+"PCI"] = ParamEntry{Value: "0", Writable: true}
+		return []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cwmp="%s">
+  <soap-env:Header><cwmp:ID soap-env:mustUnderstand="1">%s</cwmp:ID></soap-env:Header>
+  <soap-env:Body><cwmp:AddObjectResponse><InstanceNumber>%d</InstanceNumber><Status>0</Status></cwmp:AddObjectResponse></soap-env:Body>
+</soap-env:Envelope>`, ns, id, inst))
+
+	case "DeleteObject":
+		if env.DeleteObjectReq == nil {
+			return cwmp.BuildFault(ns, id, "Client", "CWMP Fault", 9003, "Invalid arguments")
+		}
+		prefix := env.DeleteObjectReq.ObjectName
+		found := false
+		for k := range c.params {
+			if strings.HasPrefix(k, prefix) {
+				delete(c.params, k)
+				found = true
+			}
+		}
+		if !found {
+			return cwmp.BuildFault(ns, id, "Client", "CWMP Fault", 9005, "Invalid object instance: "+prefix)
+		}
+		return []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cwmp="%s">
+  <soap-env:Header><cwmp:ID soap-env:mustUnderstand="1">%s</cwmp:ID></soap-env:Header>
+  <soap-env:Body><cwmp:DeleteObjectResponse><Status>0</Status></cwmp:DeleteObjectResponse></soap-env:Body>
+</soap-env:Envelope>`, ns, id))
+
+	case "Reboot":
+		c.RebootCount++
+		return []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cwmp="%s">
+  <soap-env:Header><cwmp:ID soap-env:mustUnderstand="1">%s</cwmp:ID></soap-env:Header>
+  <soap-env:Body><cwmp:RebootResponse/></soap-env:Body>
+</soap-env:Envelope>`, ns, id))
+
+	case "FactoryReset":
+		c.ResetCount++
+		return []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cwmp="%s">
+  <soap-env:Header><cwmp:ID soap-env:mustUnderstand="1">%s</cwmp:ID></soap-env:Header>
+  <soap-env:Body><cwmp:FactoryResetResponse/></soap-env:Body>
+</soap-env:Envelope>`, ns, id))
+
+	case "Download":
+		if env.DownloadReq == nil || env.DownloadReq.URL == "" {
+			return cwmp.BuildFault(ns, id, "Client", "CWMP Fault", 9003, "Invalid Download URL")
+		}
+		resp, err := c.client.Get(env.DownloadReq.URL)
+		if err != nil {
+			return cwmp.BuildFault(ns, id, "Client", "CWMP Fault", 9010, err.Error())
+		}
+		data, rErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if rErr != nil || resp.StatusCode != http.StatusOK {
+			return cwmp.BuildFault(ns, id, "Client", "CWMP Fault", 9010, fmt.Sprintf("HTTP %d", resp.StatusCode))
+		}
+		c.DownloadedData = data
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		return []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cwmp="%s">
+  <soap-env:Header><cwmp:ID soap-env:mustUnderstand="1">%s</cwmp:ID></soap-env:Header>
+  <soap-env:Body><cwmp:DownloadResponse><Status>0</Status><StartTime>%s</StartTime><CompleteTime>%s</CompleteTime></cwmp:DownloadResponse></soap-env:Body>
+</soap-env:Envelope>`, ns, id, nowStr, nowStr))
+
 	default:
 		return cwmp.BuildFault(ns, id, "Client", "Method not supported", 9000, "Method not supported")
 	}

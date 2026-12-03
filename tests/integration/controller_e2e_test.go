@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -376,5 +377,162 @@ func TestControllerFullTreeGPNAndCustomSetParameterValues(t *testing.T) {
 	devAfter, _ := ctrl.Registry().Get(devKey)
 	if got := devAfter.Params["Device.DeviceInfo.ProvisioningCode"].Value; got != "LAB-CUSTOM-99" {
 		t.Fatalf("Registry ProvisioningCode not updated by readback: %q", got)
+	}
+}
+
+func TestControllerFullACSRPCs(t *testing.T) {
+	acsPort := freeTCPPort(t)
+	dnsPort := freeDualPort(t)
+
+	cfg := config.Default()
+	cfg.Network.AdapterName = config.LoopbackAdapterName
+	cfg.DHCP.Enabled = false
+	cfg.DNS.Enabled = true
+	cfg.DNS.Port = dnsPort
+	cfg.ACS.Enabled = true
+	cfg.ACS.Port = acsPort
+
+	logMgr := logging.NewManager(logging.Options{Level: logging.LevelDebug})
+	defer logMgr.Close()
+
+	ctrl := app.NewController(filepath.Join(t.TempDir(), "config.json"), cfg, logMgr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := ctrl.StartServices(ctx); err != nil {
+		t.Fatalf("StartServices: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = ctrl.StopServices(stopCtx)
+	}()
+
+	cpe := simulator.New(simulator.Options{
+		URL:          fmt.Sprintf("http://127.0.0.1:%d/", acsPort),
+		Model:        "tr181",
+		SerialNumber: "FULLRPC-01",
+	})
+	sessionDone := make(chan error, 8)
+	_, stopCR, err := cpe.StartConnReqListener(ctx, func(res *simulator.SessionResult, sErr error) {
+		if sErr != nil {
+			sessionDone <- sErr
+			return
+		}
+		if res == nil || !res.Terminated {
+			sessionDone <- fmt.Errorf("session not terminated cleanly: %+v", res)
+			return
+		}
+		sessionDone <- nil
+	})
+	if err != nil {
+		t.Fatalf("StartConnReqListener: %v", err)
+	}
+	defer stopCR()
+
+	if _, err := cpe.RunSession(ctx); err != nil {
+		t.Fatalf("initial RunSession: %v", err)
+	}
+	devKey := "001122-SimGateway-FULLRPC-01"
+	objPath := "Device.Cellular.Interface.1.X_NRCellLocked."
+
+	// Monitor mode must reject all mutating RPCs.
+	if _, err := ctrl.QueueAddObject(devKey, objPath); err == nil {
+		t.Fatal("Monitor mode must reject QueueAddObject")
+	}
+	if _, err := ctrl.QueueDeleteObject(devKey, objPath+"1."); err == nil {
+		t.Fatal("Monitor mode must reject QueueDeleteObject")
+	}
+	if _, err := ctrl.QueueReboot(devKey); err == nil {
+		t.Fatal("Monitor mode must reject QueueReboot")
+	}
+	if _, err := ctrl.QueueFactoryReset(devKey); err == nil {
+		t.Fatal("Monitor mode must reject QueueFactoryReset")
+	}
+
+	// Switch to Provisioning mode and test AddObject -> SetParameterValues -> DeleteObject -> Download -> Reboot -> FactoryReset.
+	ctrl.SetMode(config.ModeProvisioning)
+
+	waitSession := func(label string) {
+		t.Helper()
+		if _, err := ctrl.TriggerConnectionRequest(ctx, devKey, "", ""); err != nil {
+			t.Fatalf("%s Summon failed: %v", label, err)
+		}
+		select {
+		case sErr := <-sessionDone:
+			if sErr != nil {
+				t.Fatalf("%s session failed: %v", label, sErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s session timed out", label)
+		}
+	}
+
+	// 1. AddObject
+	if _, err := ctrl.QueueAddObject(devKey, objPath); err != nil {
+		t.Fatalf("QueueAddObject: %v", err)
+	}
+	waitSession("AddObject")
+
+	dev, _ := ctrl.Registry().Get(devKey)
+	if _, ok := dev.Params[objPath+"1.CellID"]; !ok {
+		t.Fatalf("expected AddObject to discover %s1.CellID into Registry", objPath)
+	}
+
+	// 2. Edit new instance parameter via SetParameterValues
+	if _, err := ctrl.QueueSetParameterValues(devKey, []queue.SetParamItem{{
+		Name:  objPath + "1.CellID",
+		Value: "510183E6DA4203",
+		Type:  "xsd:string",
+	}}); err != nil {
+		t.Fatalf("QueueSetParameterValues on instance: %v", err)
+	}
+	waitSession("SPV on instance")
+	if got, _ := cpe.Param(objPath + "1.CellID"); got.Value != "510183E6DA4203" {
+		t.Fatalf("instance CellID not updated on CPE: %+v", got)
+	}
+
+	// 3. DeleteObject
+	if _, err := ctrl.QueueDeleteObject(devKey, objPath+"1."); err != nil {
+		t.Fatalf("QueueDeleteObject: %v", err)
+	}
+	waitSession("DeleteObject")
+	devAfterDel, _ := ctrl.Registry().Get(devKey)
+	if _, exists := devAfterDel.Params[objPath+"1.CellID"]; exists {
+		t.Fatalf("expected %s1.CellID pruned from Registry after DeleteObject", objPath)
+	}
+
+	// 4. Push File (Download)
+	sampleFile := filepath.Join(t.TempDir(), "lab-config.xml")
+	payload := []byte("<config>miniacs-lab-test</config>")
+	if err := os.WriteFile(sampleFile, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrl.QueueDownload(devKey, "3 Vendor Configuration File", sampleFile, "lab-config.xml"); err != nil {
+		t.Fatalf("QueueDownload: %v", err)
+	}
+	waitSession("Download")
+	if string(cpe.DownloadedData) != string(payload) {
+		t.Fatalf("CPE did not download staged file: got %q", string(cpe.DownloadedData))
+	}
+
+	// 5. Reboot & FactoryReset
+	if _, err := ctrl.QueueReboot(devKey); err != nil {
+		t.Fatalf("QueueReboot: %v", err)
+	}
+	waitSession("Reboot")
+	if _, err := ctrl.QueueFactoryReset(devKey); err != nil {
+		t.Fatalf("QueueFactoryReset: %v", err)
+	}
+	waitSession("FactoryReset")
+	if cpe.RebootCount != 1 || cpe.ResetCount != 1 {
+		t.Fatalf("expected reboot=1 reset=1, got %d %d", cpe.RebootCount, cpe.ResetCount)
+	}
+
+	// 6. DeleteDevice
+	if err := ctrl.DeleteDevice(devKey); err != nil {
+		t.Fatalf("DeleteDevice: %v", err)
+	}
+	if _, ok := ctrl.Registry().Get(devKey); ok {
+		t.Fatal("device still in registry after DeleteDevice")
 	}
 }

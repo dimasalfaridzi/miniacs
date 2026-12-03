@@ -28,6 +28,11 @@ const (
 	KindGetParameterNames  TaskKind = "GetParameterNames"
 	KindGetParameterValues TaskKind = "GetParameterValues"
 	KindSetParameterValues TaskKind = "SetParameterValues"
+	KindAddObject          TaskKind = "AddObject"
+	KindDeleteObject       TaskKind = "DeleteObject"
+	KindReboot             TaskKind = "Reboot"
+	KindFactoryReset       TaskKind = "FactoryReset"
+	KindDownload           TaskKind = "Download"
 	KindProvisionProfile   TaskKind = "ProvisionProfile"
 )
 
@@ -36,6 +41,14 @@ type SetParamItem struct {
 	Name  string
 	Value string
 	Type  string
+}
+
+// DownloadSpec describes a file transfer for KindDownload tasks.
+type DownloadSpec struct {
+	FileType       string
+	URL            string
+	FileSize       int64
+	TargetFileName string
 }
 
 // TaskStatus tracks the lifecycle of an asynchronous queued task.
@@ -61,6 +74,7 @@ type Task struct {
 	NextLevel           bool
 	ParamNames          []string
 	SetParams           []SetParamItem
+	Download            *DownloadSpec
 	Profile             *config.ProfileConfig
 	CreatedAt           time.Time
 	ExpiresAt           time.Time
@@ -256,6 +270,26 @@ func (q *Queue) Cancel(id string, now time.Time) error {
 	return nil
 }
 
+// CancelDevice cancels all Pending tasks for a specific device (used when removing a device).
+func (q *Queue) CancelDevice(deviceKey string, now time.Time) int {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := 0
+	for _, t := range q.tasks {
+		if t.DeviceKey == deviceKey && t.Status == StatusPending {
+			t.Status = StatusCancelled
+			t.Result = "Device removed by operator"
+			t.UpdatedAt = now
+			t.History = append(t.History, fmt.Sprintf("%s cancelled (device removed)", now.Format("15:04:05")))
+			n++
+		}
+	}
+	return n
+}
+
 // Expire sweeps Pending tasks whose ExpiresAt has elapsed.
 func (q *Queue) Expire(now time.Time) int {
 	if now.IsZero() {
@@ -312,6 +346,10 @@ func cloneTask(t *Task) Task {
 	cp.ParamNames = append([]string(nil), t.ParamNames...)
 	cp.SetParams = append([]SetParamItem(nil), t.SetParams...)
 	cp.History = append([]string(nil), t.History...)
+	if t.Download != nil {
+		d := *t.Download
+		cp.Download = &d
+	}
 	if t.Profile != nil {
 		p := *t.Profile
 		cp.Profile = &p

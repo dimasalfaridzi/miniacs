@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.3.0-win7] - 2026-12-03
+
+### Added
+- Full TR-069 ACS RPC Suite (`internal/cwmp`, `internal/queue`, `internal/device`, `internal/app`, `internal/gui`):
+  - **`AddObject` / `DeleteObject`**: Create and delete multi-instance object nodes (`+ Add Instance` / `- Delete Instance` in Device Explorer) with automatic `GetParameterNames` + `GetParameterValues` discovery on newly created instances and cache pruning on delete.
+  - **`Reboot` & `FactoryReset`**: Provisioning-Mode-gated device reboot and factory reset with confirmation dialogs and optional immediate Summon.
+  - **`Download` (Push File)**: Isolated token-scoped HTTP file server (`/files/<token>/<name>`) inside `cwmp.Server` (`internal/cwmp/files.go`) supporting `1 Firmware Upgrade Image`, `2 Web Content`, and `3 Vendor Configuration File`, plus `TransferComplete` structured logging.
+  - **Device Management**: Export device parameters to JSON (`Export Params (JSON)`) and remove devices from registry (`Delete Device`).
+
 ## [1.2.0-win7] - 2026-12-03
 
 ### Added

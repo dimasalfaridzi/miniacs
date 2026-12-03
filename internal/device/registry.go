@@ -260,6 +260,38 @@ func (r *Registry) SetProvisionStatus(key string, status ProvisionStatus, note s
 	d.ProvisionNote = note
 }
 
+// DeletePrefix removes all cached parameters for key starting with prefix (used after DeleteObject).
+func (r *Registry) DeletePrefix(key, prefix string) int {
+	if prefix == "" {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.devices[key]
+	if !ok {
+		return 0
+	}
+	removed := 0
+	for name := range d.Params {
+		if strings.HasPrefix(name, prefix) {
+			delete(d.Params, name)
+			removed++
+		}
+	}
+	return removed
+}
+
+// Delete removes a device from the in-memory registry.
+func (r *Registry) Delete(key string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.devices[key]; !ok {
+		return false
+	}
+	delete(r.devices, key)
+	return true
+}
+
 // Get returns a copy of the device matching key.
 func (r *Registry) Get(key string) (Device, bool) {
 	r.mu.RLock()

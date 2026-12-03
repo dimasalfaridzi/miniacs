@@ -25,6 +25,7 @@ type ServerOptions struct {
 	MaxBodyBytes   int64
 	SessionTimeout time.Duration
 	SessionManager *SessionManager
+	FileStore      *FileStore
 	HTTPLog        *logging.Logger
 	CWMPLog        *logging.Logger
 }
@@ -98,6 +99,9 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 
 	mux := http.NewServeMux()
+	if s.opts.FileStore != nil {
+		mux.Handle("/files/", s.opts.FileStore)
+	}
 	mux.HandleFunc("/", s.handleCWMP)
 
 	srv := &http.Server{

@@ -122,3 +122,44 @@ func TestBuildSetParameterValuesAndFaultDecode(t *testing.T) {
 		t.Fatalf("unexpected fault decode: %+v", env.Fault)
 	}
 }
+
+func TestBuildAndParseAddDeleteRebootResetDownload(t *testing.T) {
+	ns := "urn:dslforum-org:cwmp-1-2"
+
+	addEnv, err := ParseSOAP(BuildAddObject(ns, "a1", "Device.Cellular.Interface.1.X_NRCellLocked.", "miniacs-1"))
+	if err != nil || addEnv.AddObjectReq == nil || addEnv.AddObjectReq.ObjectName != "Device.Cellular.Interface.1.X_NRCellLocked." {
+		t.Fatalf("AddObject roundtrip failed: env=%+v err=%v", addEnv, err)
+	}
+
+	delEnv, err := ParseSOAP(BuildDeleteObject(ns, "d1", "Device.Cellular.Interface.1.X_NRCellLocked.2.", "miniacs-2"))
+	if err != nil || delEnv.DeleteObjectReq == nil || delEnv.DeleteObjectReq.ObjectName != "Device.Cellular.Interface.1.X_NRCellLocked.2." {
+		t.Fatalf("DeleteObject roundtrip failed: env=%+v err=%v", delEnv, err)
+	}
+
+	rebEnv, err := ParseSOAP(BuildReboot(ns, "r1", "reboot-1"))
+	if err != nil || rebEnv.RebootReq == nil || rebEnv.RebootReq.CommandKey != "reboot-1" {
+		t.Fatalf("Reboot roundtrip failed: env=%+v err=%v", rebEnv, err)
+	}
+
+	rstEnv, err := ParseSOAP(BuildFactoryReset(ns, "f1"))
+	if err != nil || rstEnv.Method != "FactoryReset" {
+		t.Fatalf("FactoryReset roundtrip failed: env=%+v err=%v", rstEnv, err)
+	}
+
+	dlEnv, err := ParseSOAP(BuildDownload(ns, "dl1", DownloadRequest{
+		CommandKey:     "dl-cmd",
+		FileType:       "1 Firmware Upgrade Image",
+		URL:            "http://192.168.77.1:7547/files/abc/fw.bin",
+		FileSize:       1024,
+		TargetFileName: "fw.bin",
+	}))
+	if err != nil || dlEnv.DownloadReq == nil || dlEnv.DownloadReq.FileSize != 1024 || dlEnv.DownloadReq.TargetFileName != "fw.bin" {
+		t.Fatalf("Download roundtrip failed: env=%+v err=%v", dlEnv, err)
+	}
+
+	addRespXML := `<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cwmp="` + ns + `"><soap-env:Body><cwmp:AddObjectResponse><InstanceNumber>4</InstanceNumber><Status>0</Status></cwmp:AddObjectResponse></soap-env:Body></soap-env:Envelope>`
+	addResp, err := ParseSOAP([]byte(addRespXML))
+	if err != nil || addResp.AddObjectResp == nil || addResp.AddObjectResp.InstanceNumber != 4 {
+		t.Fatalf("AddObjectResponse decode failed: env=%+v err=%v", addResp, err)
+	}
+}

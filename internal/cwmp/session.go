@@ -258,6 +258,14 @@ func (m *SessionManager) HandleHTTP(r *http.Request, body []byte) (status int, s
 		m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusOK, "GetRPCMethodsResponse", env.HeaderID, r.RemoteAddr, out)
 		return http.StatusOK, "", out
 	case "TransferComplete":
+		if env.TransferComplete != nil && m.opts.CWMPLog != nil {
+			m.opts.CWMPLog.Info("TransferComplete received",
+				"device", devKey,
+				"command_key", env.TransferComplete.CommandKey,
+				"fault_code", env.TransferComplete.FaultCode,
+				"fault_string", env.TransferComplete.FaultString,
+			)
+		}
 		out := BuildTransferCompleteResponse(cwmpNS, env.HeaderID)
 		m.opts.Inspector.Record(devKey, "ACS -> CPE", http.StatusOK, "TransferCompleteResponse", env.HeaderID, r.RemoteAddr, out)
 		return http.StatusOK, "", out
@@ -544,11 +552,8 @@ func (m *SessionManager) advanceSession(sid string, env *ParsedEnvelope, remoteA
 	if m.opts.JobFactory != nil {
 		job = m.opts.JobFactory(nextTask, dev)
 	}
-	if job == nil && nextTask.Kind == queue.KindSetParameterValues {
-		job = newSetParamJob(nextTask)
-	}
 	if job == nil {
-		job = newReadOnlyJob(nextTask)
+		job = m.newBuiltinJob(nextTask)
 	}
 	if job == nil {
 		m.opts.Queue.Fail(nextTask.ID, "No job handler available", now)
@@ -652,6 +657,177 @@ func (j *readOnlyJob) Next(cwmpNS, msgID string, resp *ParsedEnvelope) ([]byte, 
 		}
 	}
 	return nil, "", true, TaskOutcome{Completed: true, Result: "OK"}
+}
+
+func (m *SessionManager) newBuiltinJob(t *queue.Task) ActiveJob {
+	if t == nil {
+		return nil
+	}
+	switch t.Kind {
+	case queue.KindSetParameterValues:
+		return newSetParamJob(t)
+	case queue.KindAddObject:
+		return &addObjectJob{task: t, reg: m.opts.Registry}
+	case queue.KindDeleteObject:
+		return &deleteObjectJob{task: t, reg: m.opts.Registry}
+	case queue.KindReboot:
+		return &rebootJob{task: t}
+	case queue.KindFactoryReset:
+		return &factoryResetJob{task: t}
+	case queue.KindDownload:
+		return &downloadJob{task: t}
+	default:
+		return newReadOnlyJob(t)
+	}
+}
+
+type addObjectJob struct {
+	task         *queue.Task
+	reg          *device.Registry
+	step         int // 0=AddObject, 1=awaitAddResp->GPN, 2=awaitGPN->GPV, 3=awaitGPV->done
+	instancePath string
+	addStatus    int
+}
+
+func (j *addObjectJob) Next(cwmpNS, msgID string, resp *ParsedEnvelope) ([]byte, string, bool, TaskOutcome) {
+	if j.step == 0 {
+		j.step = 1
+		return BuildAddObject(cwmpNS, msgID, j.task.ParamPath, "miniacs-"+j.task.ID), "AddObject", false, TaskOutcome{}
+	}
+	if resp == nil {
+		return nil, "", true, TaskOutcome{Requeue: true, Result: "Session interrupted"}
+	}
+	if resp.Fault != nil {
+		return nil, "", true, TaskOutcome{
+			Result: fmt.Sprintf("CWMP Fault %d: %s", resp.Fault.CWMPFaultCode, resp.Fault.CWMPFaultString),
+		}
+	}
+	switch j.step {
+	case 1:
+		if resp.AddObjectResp == nil {
+			return nil, "", true, TaskOutcome{Result: fmt.Sprintf("Expected AddObjectResponse, got %s", resp.Method)}
+		}
+		j.addStatus = resp.AddObjectResp.Status
+		j.instancePath = fmt.Sprintf("%s%d.", j.task.ParamPath, resp.AddObjectResp.InstanceNumber)
+		j.step = 2
+		return BuildGetParameterNames(cwmpNS, msgID, j.instancePath, false), "GetParameterNames", false, TaskOutcome{}
+	case 2:
+		j.step = 3
+		return BuildGetParameterValues(cwmpNS, msgID, []string{j.instancePath}), "GetParameterValues", false, TaskOutcome{}
+	default:
+		msg := fmt.Sprintf("Created %s (status=%d)", j.instancePath, j.addStatus)
+		return nil, "", true, TaskOutcome{Completed: true, Result: msg}
+	}
+}
+
+type deleteObjectJob struct {
+	task *queue.Task
+	reg  *device.Registry
+	sent bool
+}
+
+func (j *deleteObjectJob) Next(cwmpNS, msgID string, resp *ParsedEnvelope) ([]byte, string, bool, TaskOutcome) {
+	if !j.sent {
+		j.sent = true
+		return BuildDeleteObject(cwmpNS, msgID, j.task.ParamPath, "miniacs-"+j.task.ID), "DeleteObject", false, TaskOutcome{}
+	}
+	if resp == nil {
+		return nil, "", true, TaskOutcome{Requeue: true, Result: "Session interrupted"}
+	}
+	if resp.Fault != nil {
+		return nil, "", true, TaskOutcome{
+			Result: fmt.Sprintf("CWMP Fault %d: %s", resp.Fault.CWMPFaultCode, resp.Fault.CWMPFaultString),
+		}
+	}
+	if resp.DeleteObjectResp == nil {
+		return nil, "", true, TaskOutcome{Result: fmt.Sprintf("Expected DeleteObjectResponse, got %s", resp.Method)}
+	}
+	if j.reg != nil {
+		j.reg.DeletePrefix(j.task.DeviceKey, j.task.ParamPath)
+	}
+	return nil, "", true, TaskOutcome{
+		Completed: true,
+		Result:    fmt.Sprintf("Deleted %s (status=%d)", j.task.ParamPath, resp.DeleteObjectResp.Status),
+	}
+}
+
+type rebootJob struct {
+	task *queue.Task
+	sent bool
+}
+
+func (j *rebootJob) Next(cwmpNS, msgID string, resp *ParsedEnvelope) ([]byte, string, bool, TaskOutcome) {
+	if !j.sent {
+		j.sent = true
+		return BuildReboot(cwmpNS, msgID, "miniacs-reboot-"+j.task.ID), "Reboot", false, TaskOutcome{}
+	}
+	if resp == nil {
+		return nil, "", true, TaskOutcome{Requeue: true, Result: "Session interrupted"}
+	}
+	if resp.Fault != nil {
+		return nil, "", true, TaskOutcome{
+			Result: fmt.Sprintf("CWMP Fault %d: %s", resp.Fault.CWMPFaultCode, resp.Fault.CWMPFaultString),
+		}
+	}
+	return nil, "", true, TaskOutcome{Completed: true, Result: "Reboot accepted"}
+}
+
+type factoryResetJob struct {
+	task *queue.Task
+	sent bool
+}
+
+func (j *factoryResetJob) Next(cwmpNS, msgID string, resp *ParsedEnvelope) ([]byte, string, bool, TaskOutcome) {
+	if !j.sent {
+		j.sent = true
+		return BuildFactoryReset(cwmpNS, msgID), "FactoryReset", false, TaskOutcome{}
+	}
+	if resp == nil {
+		return nil, "", true, TaskOutcome{Requeue: true, Result: "Session interrupted"}
+	}
+	if resp.Fault != nil {
+		return nil, "", true, TaskOutcome{
+			Result: fmt.Sprintf("CWMP Fault %d: %s", resp.Fault.CWMPFaultCode, resp.Fault.CWMPFaultString),
+		}
+	}
+	return nil, "", true, TaskOutcome{Completed: true, Result: "FactoryReset accepted"}
+}
+
+type downloadJob struct {
+	task *queue.Task
+	sent bool
+}
+
+func (j *downloadJob) Next(cwmpNS, msgID string, resp *ParsedEnvelope) ([]byte, string, bool, TaskOutcome) {
+	if !j.sent {
+		if j.task.Download == nil {
+			return nil, "", true, TaskOutcome{Result: "Missing Download specification"}
+		}
+		j.sent = true
+		return BuildDownload(cwmpNS, msgID, DownloadRequest{
+			CommandKey:     "miniacs-dl-" + j.task.ID,
+			FileType:       j.task.Download.FileType,
+			URL:            j.task.Download.URL,
+			FileSize:       j.task.Download.FileSize,
+			TargetFileName: j.task.Download.TargetFileName,
+			DelaySeconds:   0,
+		}), "Download", false, TaskOutcome{}
+	}
+	if resp == nil {
+		return nil, "", true, TaskOutcome{Requeue: true, Result: "Session interrupted"}
+	}
+	if resp.Fault != nil {
+		return nil, "", true, TaskOutcome{
+			Result: fmt.Sprintf("CWMP Fault %d: %s", resp.Fault.CWMPFaultCode, resp.Fault.CWMPFaultString),
+		}
+	}
+	if resp.DownloadResp == nil {
+		return nil, "", true, TaskOutcome{Result: fmt.Sprintf("Expected DownloadResponse, got %s", resp.Method)}
+	}
+	return nil, "", true, TaskOutcome{
+		Completed: true,
+		Result:    fmt.Sprintf("Download accepted (status=%d)", resp.DownloadResp.Status),
+	}
 }
 
 type setParamJob struct {

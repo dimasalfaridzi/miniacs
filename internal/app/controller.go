@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +68,7 @@ type Controller struct {
 	registry        *device.Registry
 	queue           *queue.Queue
 	inspector       *cwmp.Inspector
+	fileStore       *cwmp.FileStore
 	history         *provision.HistoryStore
 	sessions        *cwmp.SessionManager
 
@@ -96,6 +98,7 @@ func NewController(cfgPath string, cfg config.Config, logMgr *logging.Manager) *
 		registry:     device.NewRegistry(),
 		queue:        queue.NewQueue(),
 		inspector:    cwmp.NewInspector(2000),
+		fileStore:    cwmp.NewFileStore(),
 		history:      provision.NewHistoryStore(),
 	}
 
@@ -384,6 +387,7 @@ func (c *Controller) StartServices(ctx context.Context) error {
 			MaxBodyBytes:   cfg.ACS.MaxBodyBytes,
 			SessionTimeout: time.Duration(cfg.ACS.SessionTimeoutSec) * time.Second,
 			SessionManager: c.sessions,
+			FileStore:      c.fileStore,
 			HTTPLog:        c.httpLog,
 			CWMPLog:        c.cwmpLog,
 		})
@@ -572,6 +576,183 @@ func (c *Controller) QueueSetParameterValues(deviceKey string, params []queue.Se
 	}
 	c.queueLog.Info("Custom SetParameterValues queued", "task", t.ID, "device", deviceKey, "params", strings.Join(names, ","))
 	return t, nil
+}
+
+// QueueAddObject queues a TR-069 AddObject RPC to create a new multi-instance object child.
+func (c *Controller) QueueAddObject(deviceKey, objectPath string) (queue.Task, error) {
+	if c.Mode() != config.ModeProvisioning {
+		return queue.Task{}, errors.New("AddObject is blocked in Monitor mode; switch to Provisioning mode first")
+	}
+	if _, ok := c.registry.Get(deviceKey); !ok {
+		return queue.Task{}, fmt.Errorf("device %q not found", deviceKey)
+	}
+	objectPath = strings.TrimSpace(objectPath)
+	if objectPath == "" || !strings.HasSuffix(objectPath, ".") {
+		return queue.Task{}, fmt.Errorf("AddObject path must be an object path ending with '.' (got %q)", objectPath)
+	}
+	cfg := c.Config()
+	now := time.Now()
+	t, err := c.queue.Enqueue(queue.Task{
+		DeviceKey:  deviceKey,
+		Kind:       queue.KindAddObject,
+		ReadOnly:   false,
+		Approved:   true,
+		ParamPath:  objectPath,
+		MaxRetries: cfg.Queue.MaxRetries,
+		ExpiresAt:  now.Add(expDuration(cfg.Queue.ExpirationMinutes)),
+		DedupKey:   queue.ComputeDedupKey(deviceKey, queue.KindAddObject, fmt.Sprintf("%s|%d", objectPath, now.UnixNano())),
+	}, now)
+	if err != nil {
+		return queue.Task{}, err
+	}
+	c.queueLog.Info("AddObject queued", "task", t.ID, "device", deviceKey, "object", objectPath)
+	return t, nil
+}
+
+// QueueDeleteObject queues a TR-069 DeleteObject RPC to remove an object instance.
+func (c *Controller) QueueDeleteObject(deviceKey, objectPath string) (queue.Task, error) {
+	if c.Mode() != config.ModeProvisioning {
+		return queue.Task{}, errors.New("DeleteObject is blocked in Monitor mode; switch to Provisioning mode first")
+	}
+	if _, ok := c.registry.Get(deviceKey); !ok {
+		return queue.Task{}, fmt.Errorf("device %q not found", deviceKey)
+	}
+	objectPath = strings.TrimSpace(objectPath)
+	if objectPath == "" || !strings.HasSuffix(objectPath, ".") {
+		return queue.Task{}, fmt.Errorf("DeleteObject path must be an instance path ending with '.' (got %q)", objectPath)
+	}
+	cfg := c.Config()
+	now := time.Now()
+	t, err := c.queue.Enqueue(queue.Task{
+		DeviceKey:  deviceKey,
+		Kind:       queue.KindDeleteObject,
+		ReadOnly:   false,
+		Approved:   true,
+		ParamPath:  objectPath,
+		MaxRetries: cfg.Queue.MaxRetries,
+		ExpiresAt:  now.Add(expDuration(cfg.Queue.ExpirationMinutes)),
+		DedupKey:   queue.ComputeDedupKey(deviceKey, queue.KindDeleteObject, objectPath),
+	}, now)
+	if err != nil {
+		return queue.Task{}, err
+	}
+	c.queueLog.Info("DeleteObject queued", "task", t.ID, "device", deviceKey, "object", objectPath)
+	return t, nil
+}
+
+// QueueReboot queues a TR-069 Reboot RPC for an authorized device.
+func (c *Controller) QueueReboot(deviceKey string) (queue.Task, error) {
+	if c.Mode() != config.ModeProvisioning {
+		return queue.Task{}, errors.New("Reboot is blocked in Monitor mode; switch to Provisioning mode first")
+	}
+	if _, ok := c.registry.Get(deviceKey); !ok {
+		return queue.Task{}, fmt.Errorf("device %q not found", deviceKey)
+	}
+	cfg := c.Config()
+	now := time.Now()
+	t, err := c.queue.Enqueue(queue.Task{
+		DeviceKey:  deviceKey,
+		Kind:       queue.KindReboot,
+		ReadOnly:   false,
+		Approved:   true,
+		MaxRetries: cfg.Queue.MaxRetries,
+		ExpiresAt:  now.Add(expDuration(cfg.Queue.ExpirationMinutes)),
+		DedupKey:   queue.ComputeDedupKey(deviceKey, queue.KindReboot, fmt.Sprintf("%d", now.UnixNano())),
+	}, now)
+	if err != nil {
+		return queue.Task{}, err
+	}
+	c.queueLog.Info("Reboot queued", "task", t.ID, "device", deviceKey)
+	return t, nil
+}
+
+// QueueFactoryReset queues a TR-069 FactoryReset RPC for an authorized device.
+func (c *Controller) QueueFactoryReset(deviceKey string) (queue.Task, error) {
+	if c.Mode() != config.ModeProvisioning {
+		return queue.Task{}, errors.New("FactoryReset is blocked in Monitor mode; switch to Provisioning mode first")
+	}
+	if _, ok := c.registry.Get(deviceKey); !ok {
+		return queue.Task{}, fmt.Errorf("device %q not found", deviceKey)
+	}
+	cfg := c.Config()
+	now := time.Now()
+	t, err := c.queue.Enqueue(queue.Task{
+		DeviceKey:  deviceKey,
+		Kind:       queue.KindFactoryReset,
+		ReadOnly:   false,
+		Approved:   true,
+		MaxRetries: cfg.Queue.MaxRetries,
+		ExpiresAt:  now.Add(expDuration(cfg.Queue.ExpirationMinutes)),
+		DedupKey:   queue.ComputeDedupKey(deviceKey, queue.KindFactoryReset, fmt.Sprintf("%d", now.UnixNano())),
+	}, now)
+	if err != nil {
+		return queue.Task{}, err
+	}
+	c.queueLog.Info("FactoryReset queued", "task", t.ID, "device", deviceKey)
+	return t, nil
+}
+
+// QueueDownload stages localFilePath on the isolated CWMP HTTP listener and queues a Download RPC.
+func (c *Controller) QueueDownload(deviceKey, fileType, localFilePath, targetFileName string) (queue.Task, error) {
+	if c.Mode() != config.ModeProvisioning {
+		return queue.Task{}, errors.New("Download is blocked in Monitor mode; switch to Provisioning mode first")
+	}
+	if _, ok := c.registry.Get(deviceKey); !ok {
+		return queue.Task{}, fmt.Errorf("device %q not found", deviceKey)
+	}
+	sf, err := c.fileStore.Stage(localFilePath)
+	if err != nil {
+		return queue.Task{}, err
+	}
+	if strings.TrimSpace(targetFileName) == "" {
+		targetFileName = sf.Filename
+	}
+	if strings.TrimSpace(fileType) == "" {
+		fileType = "1 Firmware Upgrade Image"
+	}
+
+	c.mu.RLock()
+	acs := c.acsSvc
+	cfg := c.cfg
+	c.mu.RUnlock()
+
+	hostPort := fmt.Sprintf("%s:%d", cfg.EffectiveBindIP(), cfg.ACS.Port)
+	if acs != nil && acs.Status().Addr != "" {
+		hostPort = acs.Status().Addr
+	}
+	dlURL := fmt.Sprintf("http://%s/files/%s/%s", hostPort, sf.Token, url.PathEscape(sf.Filename))
+
+	now := time.Now()
+	t, err := c.queue.Enqueue(queue.Task{
+		DeviceKey: deviceKey,
+		Kind:      queue.KindDownload,
+		ReadOnly:  false,
+		Approved:  true,
+		Download: &queue.DownloadSpec{
+			FileType:       fileType,
+			URL:            dlURL,
+			FileSize:       sf.Size,
+			TargetFileName: targetFileName,
+		},
+		MaxRetries: cfg.Queue.MaxRetries,
+		ExpiresAt:  now.Add(expDuration(cfg.Queue.ExpirationMinutes)),
+		DedupKey:   queue.ComputeDedupKey(deviceKey, queue.KindDownload, fmt.Sprintf("%s|%d", sf.Token, now.UnixNano())),
+	}, now)
+	if err != nil {
+		return queue.Task{}, err
+	}
+	c.queueLog.Info("Download queued", "task", t.ID, "device", deviceKey, "file", sf.Filename, "bytes", sf.Size)
+	return t, nil
+}
+
+// DeleteDevice removes deviceKey from the in-memory registry and cancels its pending tasks.
+func (c *Controller) DeleteDevice(deviceKey string) error {
+	c.queue.CancelDevice(deviceKey, time.Now())
+	if !c.registry.Delete(deviceKey) {
+		return fmt.Errorf("device %q not found", deviceKey)
+	}
+	c.appLog.Info("Device removed from registry", "device", deviceKey)
+	return nil
 }
 
 // ApproveProvision enqueues an explicitly approved provisioning task for deviceKey and profileID.

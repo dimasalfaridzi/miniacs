@@ -114,6 +114,59 @@ type SetParameterValuesRequest struct {
 	ParameterKey  string                 `xml:"ParameterKey"`
 }
 
+// AddObjectRequest holds decoded fields from an ACS AddObject RPC.
+type AddObjectRequest struct {
+	ObjectName   string `xml:"ObjectName"`
+	ParameterKey string `xml:"ParameterKey"`
+}
+
+// AddObjectResponse holds the CPE's response to AddObject.
+type AddObjectResponse struct {
+	InstanceNumber uint32 `xml:"InstanceNumber"`
+	Status         int    `xml:"Status"`
+}
+
+// DeleteObjectRequest holds decoded fields from an ACS DeleteObject RPC.
+type DeleteObjectRequest struct {
+	ObjectName   string `xml:"ObjectName"`
+	ParameterKey string `xml:"ParameterKey"`
+}
+
+// DeleteObjectResponse holds the CPE's response to DeleteObject.
+type DeleteObjectResponse struct {
+	Status int `xml:"Status"`
+}
+
+// RebootRequest holds decoded fields from an ACS Reboot RPC.
+type RebootRequest struct {
+	CommandKey string `xml:"CommandKey"`
+}
+
+// RebootResponse represents a CPE's RebootResponse.
+type RebootResponse struct{}
+
+// FactoryResetResponse represents a CPE's FactoryResetResponse.
+type FactoryResetResponse struct{}
+
+// DownloadRequest holds decoded fields from an ACS Download RPC.
+type DownloadRequest struct {
+	CommandKey     string `xml:"CommandKey"`
+	FileType       string `xml:"FileType"`
+	URL            string `xml:"URL"`
+	Username       string `xml:"Username"`
+	Password       string `xml:"Password"`
+	FileSize       int64  `xml:"FileSize"`
+	TargetFileName string `xml:"TargetFileName"`
+	DelaySeconds   int    `xml:"DelaySeconds"`
+}
+
+// DownloadResponse holds the CPE's response to Download.
+type DownloadResponse struct {
+	Status       int    `xml:"Status"`
+	StartTime    string `xml:"StartTime"`
+	CompleteTime string `xml:"CompleteTime"`
+}
+
 // SetParamFault captures a per-parameter fault inside a CWMP Fault detail.
 type SetParamFault struct {
 	ParameterName string `xml:"ParameterName"`
@@ -146,6 +199,15 @@ type ParsedEnvelope struct {
 	GetParameterValuesResp *GetParameterValuesResponse
 	SetParameterValuesReq  *SetParameterValuesRequest
 	SetParameterValuesResp *SetParameterValuesResponse
+	AddObjectReq           *AddObjectRequest
+	AddObjectResp          *AddObjectResponse
+	DeleteObjectReq        *DeleteObjectRequest
+	DeleteObjectResp       *DeleteObjectResponse
+	RebootReq              *RebootRequest
+	RebootResp             *RebootResponse
+	FactoryResetResp       *FactoryResetResponse
+	DownloadReq            *DownloadRequest
+	DownloadResp           *DownloadResponse
 	TransferComplete       *TransferCompleteRequest
 	Fault                  *SOAPFault
 }
@@ -386,6 +448,52 @@ func decodeBodyMethod(env *ParsedEnvelope, method string, raw []byte) error {
 			return fmt.Errorf("decode SetParameterValuesResponse: %w", err)
 		}
 		env.SetParameterValuesResp = &v
+	case "AddObject":
+		var v AddObjectRequest
+		if err := xml.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("decode AddObject: %w", err)
+		}
+		env.AddObjectReq = &v
+	case "AddObjectResponse":
+		var v AddObjectResponse
+		if err := xml.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("decode AddObjectResponse: %w", err)
+		}
+		env.AddObjectResp = &v
+	case "DeleteObject":
+		var v DeleteObjectRequest
+		if err := xml.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("decode DeleteObject: %w", err)
+		}
+		env.DeleteObjectReq = &v
+	case "DeleteObjectResponse":
+		var v DeleteObjectResponse
+		if err := xml.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("decode DeleteObjectResponse: %w", err)
+		}
+		env.DeleteObjectResp = &v
+	case "Reboot":
+		var v RebootRequest
+		if err := xml.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("decode Reboot: %w", err)
+		}
+		env.RebootReq = &v
+	case "RebootResponse":
+		env.RebootResp = &RebootResponse{}
+	case "FactoryResetResponse":
+		env.FactoryResetResp = &FactoryResetResponse{}
+	case "Download":
+		var v DownloadRequest
+		if err := xml.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("decode Download: %w", err)
+		}
+		env.DownloadReq = &v
+	case "DownloadResponse":
+		var v DownloadResponse
+		if err := xml.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("decode DownloadResponse: %w", err)
+		}
+		env.DownloadResp = &v
 	case "TransferComplete":
 		var v TransferCompleteRequest
 		if err := xml.Unmarshal(raw, &v); err != nil {
@@ -525,6 +633,46 @@ func BuildSetParameterValues(cwmpNS, id, paramKey string, params []SetParam) []b
 // BuildTransferCompleteResponse builds a cwmp:TransferCompleteResponse envelope.
 func BuildTransferCompleteResponse(cwmpNS, id string) []byte {
 	return wrapEnvelope(cwmpNS, id, `<cwmp:TransferCompleteResponse/>`)
+}
+
+// BuildAddObject builds a cwmp:AddObject request for creating a new object instance.
+func BuildAddObject(cwmpNS, id, objectName, paramKey string) []byte {
+	body := fmt.Sprintf(`<cwmp:AddObject><ObjectName>%s</ObjectName><ParameterKey>%s</ParameterKey></cwmp:AddObject>`,
+		xmlEscape(objectName), xmlEscape(paramKey))
+	return wrapEnvelope(cwmpNS, id, body)
+}
+
+// BuildDeleteObject builds a cwmp:DeleteObject request for removing an object instance.
+func BuildDeleteObject(cwmpNS, id, objectName, paramKey string) []byte {
+	body := fmt.Sprintf(`<cwmp:DeleteObject><ObjectName>%s</ObjectName><ParameterKey>%s</ParameterKey></cwmp:DeleteObject>`,
+		xmlEscape(objectName), xmlEscape(paramKey))
+	return wrapEnvelope(cwmpNS, id, body)
+}
+
+// BuildReboot builds a cwmp:Reboot request.
+func BuildReboot(cwmpNS, id, commandKey string) []byte {
+	body := fmt.Sprintf(`<cwmp:Reboot><CommandKey>%s</CommandKey></cwmp:Reboot>`, xmlEscape(commandKey))
+	return wrapEnvelope(cwmpNS, id, body)
+}
+
+// BuildFactoryReset builds a cwmp:FactoryReset request.
+func BuildFactoryReset(cwmpNS, id string) []byte {
+	return wrapEnvelope(cwmpNS, id, `<cwmp:FactoryReset/>`)
+}
+
+// BuildDownload builds a cwmp:Download request.
+func BuildDownload(cwmpNS, id string, req DownloadRequest) []byte {
+	body := fmt.Sprintf(`<cwmp:Download><CommandKey>%s</CommandKey><FileType>%s</FileType><URL>%s</URL><Username>%s</Username><Password>%s</Password><FileSize>%d</FileSize><TargetFileName>%s</TargetFileName><DelaySeconds>%d</DelaySeconds><SuccessURL/><FailureURL/></cwmp:Download>`,
+		xmlEscape(req.CommandKey),
+		xmlEscape(req.FileType),
+		xmlEscape(req.URL),
+		xmlEscape(req.Username),
+		xmlEscape(req.Password),
+		req.FileSize,
+		xmlEscape(req.TargetFileName),
+		req.DelaySeconds,
+	)
+	return wrapEnvelope(cwmpNS, id, body)
 }
 
 // BuildFault builds a SOAP Fault wrapping a CWMP Fault element.

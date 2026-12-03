@@ -179,8 +179,8 @@ func TestCookieLessCPEFlow(t *testing.T) {
 	if err != nil || !res.Terminated {
 		t.Fatalf("cookie-less RunSession failed: res=%+v err=%v", res, err)
 	}
-	if len(res.RPCsSeen) == 0 || res.RPCsSeen[0] != "GetParameterValues" {
-		t.Fatalf("expected cookie-less CPE to receive queued GetParameterValues, saw %v", res.RPCsSeen)
+	if len(res.RPCsSeen) < 2 || res.RPCsSeen[0] != "GetParameterNames" || res.RPCsSeen[1] != "GetParameterValues" {
+		t.Fatalf("expected cookie-less CPE to receive [GetParameterNames GetParameterValues], saw %v", res.RPCsSeen)
 	}
 }
 

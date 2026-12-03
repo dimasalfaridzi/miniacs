@@ -27,8 +27,16 @@ const (
 	KindGetRPCMethods      TaskKind = "GetRPCMethods"
 	KindGetParameterNames  TaskKind = "GetParameterNames"
 	KindGetParameterValues TaskKind = "GetParameterValues"
+	KindSetParameterValues TaskKind = "SetParameterValues"
 	KindProvisionProfile   TaskKind = "ProvisionProfile"
 )
+
+// SetParamItem describes a single parameter write for KindSetParameterValues tasks.
+type SetParamItem struct {
+	Name  string
+	Value string
+	Type  string
+}
 
 // TaskStatus tracks the lifecycle of an asynchronous queued task.
 type TaskStatus string
@@ -52,6 +60,7 @@ type Task struct {
 	ParamPath           string
 	NextLevel           bool
 	ParamNames          []string
+	SetParams           []SetParamItem
 	Profile             *config.ProfileConfig
 	CreatedAt           time.Time
 	ExpiresAt           time.Time
@@ -122,7 +131,7 @@ func (q *Queue) Enqueue(t Task, now time.Time) (Task, error) {
 			if existing.Status == StatusPending || existing.Status == StatusInProgress {
 				return Task{}, ErrDuplicate
 			}
-			if !t.ReadOnly && existing.Status == StatusCompleted {
+			if t.Kind == KindProvisionProfile && existing.Status == StatusCompleted {
 				return Task{}, ErrDuplicate
 			}
 		}
@@ -301,6 +310,7 @@ func (q *Queue) PendingCount() int {
 func cloneTask(t *Task) Task {
 	cp := *t
 	cp.ParamNames = append([]string(nil), t.ParamNames...)
+	cp.SetParams = append([]SetParamItem(nil), t.SetParams...)
 	cp.History = append([]string(nil), t.History...)
 	if t.Profile != nil {
 		p := *t.Profile

@@ -15,6 +15,7 @@ import (
 	"miniacs/internal/device"
 	"miniacs/internal/logging"
 	"miniacs/internal/queue"
+	"miniacs/internal/security"
 )
 
 // SessionState tracks a CPE's CWMP HTTP session progression.
@@ -435,6 +436,16 @@ func (m *SessionManager) handleInform(cookieSID, remoteIP, remoteAddr string, en
 		if _, ok := dev.Params[root+"ManagementServer.URL"]; !ok {
 			_, _ = m.opts.Queue.Enqueue(queue.Task{
 				DeviceKey:  devKey,
+				Kind:       queue.KindGetParameterNames,
+				ReadOnly:   true,
+				ParamPath:  root + "ManagementServer.",
+				NextLevel:  true,
+				MaxRetries: qCfg.MaxRetries,
+				ExpiresAt:  exp,
+				DedupKey:   queue.ComputeDedupKey(devKey, queue.KindGetParameterNames, root+"ManagementServer."),
+			}, now)
+			_, _ = m.opts.Queue.Enqueue(queue.Task{
+				DeviceKey:  devKey,
 				Kind:       queue.KindGetParameterValues,
 				ReadOnly:   true,
 				ParamNames: []string{root + "ManagementServer."},
@@ -532,6 +543,9 @@ func (m *SessionManager) advanceSession(sid string, env *ParsedEnvelope, remoteA
 	var job ActiveJob
 	if m.opts.JobFactory != nil {
 		job = m.opts.JobFactory(nextTask, dev)
+	}
+	if job == nil && nextTask.Kind == queue.KindSetParameterValues {
+		job = newSetParamJob(nextTask)
 	}
 	if job == nil {
 		job = newReadOnlyJob(nextTask)
@@ -638,4 +652,67 @@ func (j *readOnlyJob) Next(cwmpNS, msgID string, resp *ParsedEnvelope) ([]byte, 
 		}
 	}
 	return nil, "", true, TaskOutcome{Completed: true, Result: "OK"}
+}
+
+type setParamJob struct {
+	task      *queue.Task
+	step      int // 0=init, 1=awaitSPV, 2=awaitReadback
+	spvStatus int
+	readNames []string
+}
+
+func newSetParamJob(t *queue.Task) ActiveJob {
+	if t == nil || t.Kind != queue.KindSetParameterValues || len(t.SetParams) == 0 {
+		return nil
+	}
+	return &setParamJob{task: t}
+}
+
+func (j *setParamJob) Next(cwmpNS, msgID string, resp *ParsedEnvelope) ([]byte, string, bool, TaskOutcome) {
+	if j.step == 0 {
+		params := make([]SetParam, 0, len(j.task.SetParams))
+		for _, p := range j.task.SetParams {
+			typ := p.Type
+			if typ == "" {
+				typ = "xsd:string"
+			}
+			params = append(params, SetParam{Name: p.Name, Value: p.Value, Type: typ})
+			if !security.IsSensitiveKey(p.Name) {
+				j.readNames = append(j.readNames, p.Name)
+			}
+		}
+		j.step = 1
+		return BuildSetParameterValues(cwmpNS, msgID, "miniacs-"+j.task.ID, params), "SetParameterValues", false, TaskOutcome{}
+	}
+
+	if resp == nil {
+		return nil, "", true, TaskOutcome{Requeue: true, Result: "Session interrupted"}
+	}
+	if resp.Fault != nil {
+		return nil, "", true, TaskOutcome{
+			Result: fmt.Sprintf("CWMP Fault %d: %s", resp.Fault.CWMPFaultCode, resp.Fault.CWMPFaultString),
+		}
+	}
+
+	if j.step == 1 {
+		if resp.SetParameterValuesResp == nil {
+			return nil, "", true, TaskOutcome{Result: fmt.Sprintf("Expected SetParameterValuesResponse, got %s", resp.Method)}
+		}
+		j.spvStatus = resp.SetParameterValuesResp.Status
+		if len(j.readNames) > 0 {
+			j.step = 2
+			return BuildGetParameterValues(cwmpNS, msgID, j.readNames), "GetParameterValues", false, TaskOutcome{}
+		}
+		msg := "Applied (status=0)"
+		if j.spvStatus == 1 {
+			msg = "Committed pending apply/reboot (status=1)"
+		}
+		return nil, "", true, TaskOutcome{Completed: true, Result: msg}
+	}
+
+	msg := "Applied (status=0)"
+	if j.spvStatus == 1 {
+		msg = "Committed pending apply/reboot (status=1)"
+	}
+	return nil, "", true, TaskOutcome{Completed: true, Result: msg}
 }

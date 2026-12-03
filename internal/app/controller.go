@@ -529,6 +529,51 @@ func (c *Controller) QueueReadOnly(deviceKey string, kind queue.TaskKind, path s
 	return nil
 }
 
+// QueueSetParameterValues enqueues a custom parameter write (SetParameterValues) for an
+// authorized device. Strictly gated on ModeProvisioning.
+func (c *Controller) QueueSetParameterValues(deviceKey string, params []queue.SetParamItem) (queue.Task, error) {
+	if c.Mode() != config.ModeProvisioning {
+		return queue.Task{}, errors.New("SetParameterValues is blocked in Monitor mode; switch to Provisioning mode first")
+	}
+	if _, ok := c.registry.Get(deviceKey); !ok {
+		return queue.Task{}, fmt.Errorf("device %q not found", deviceKey)
+	}
+	if len(params) == 0 {
+		return queue.Task{}, errors.New("no parameters specified")
+	}
+
+	var names []string
+	for i := range params {
+		params[i].Name = strings.TrimSpace(params[i].Name)
+		if params[i].Name == "" || strings.HasSuffix(params[i].Name, ".") {
+			return queue.Task{}, fmt.Errorf("invalid leaf parameter name %q", params[i].Name)
+		}
+		if security.IsSensitiveKey(params[i].Name) && params[i].Value != "" {
+			security.RegisterSecret(params[i].Value)
+		}
+		names = append(names, params[i].Name)
+	}
+
+	cfg := c.Config()
+	now := time.Now()
+	dedupDetail := strings.Join(names, ",") + "|" + fmt.Sprintf("%d", now.UnixNano())
+	t, err := c.queue.Enqueue(queue.Task{
+		DeviceKey:  deviceKey,
+		Kind:       queue.KindSetParameterValues,
+		ReadOnly:   false,
+		Approved:   true,
+		SetParams:  params,
+		MaxRetries: cfg.Queue.MaxRetries,
+		ExpiresAt:  now.Add(expDuration(cfg.Queue.ExpirationMinutes)),
+		DedupKey:   queue.ComputeDedupKey(deviceKey, queue.KindSetParameterValues, dedupDetail),
+	}, now)
+	if err != nil {
+		return queue.Task{}, err
+	}
+	c.queueLog.Info("Custom SetParameterValues queued", "task", t.ID, "device", deviceKey, "params", strings.Join(names, ","))
+	return t, nil
+}
+
 // ApproveProvision enqueues an explicitly approved provisioning task for deviceKey and profileID.
 func (c *Controller) ApproveProvision(deviceKey, profileID string) error {
 	if c.Mode() != config.ModeProvisioning {

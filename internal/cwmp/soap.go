@@ -16,7 +16,7 @@ const (
 	DefaultCWMPNS    = "urn:dslforum-org:cwmp-1-0"
 	cwmpNSPrefix     = "urn:dslforum-org:cwmp-"
 	maxXMLDepth      = 64
-	maxXMLTokens     = 100000
+	maxXMLTokens     = 1000000
 )
 
 var (

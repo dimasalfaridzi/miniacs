@@ -16,7 +16,7 @@
 
 - **DHCP** tab: inspect active leases, MACs, hostnames, vendor class (`Option 60`), and Option 125 identity.
 - **DNS** tab: edit custom local `A` records (e.g., `acs.miniacs.lab -> 192.168.77.1`) and inspect live DNS queries.
-- **Devices** tab: click any column header to sort; click a row to view full device identity, Inform events, parameter cache, queue read-only RPCs, or trigger a **Summon (Connection Request)** to wake the CPE immediately (with optional ConnectionRequestUsername / Password). Use the **Show Sensitive Values** toggle (off by default) to inspect or copy unmasked credentials held in memory.
+- **Devices** tab: click any column header to sort; click a row to open the **Device Explorer** with live-updating identity, Inform events, parameter search/filter, `W`/`R` flags, subtree discovery (**Discover Tree (GPN)** with `NextLevel` unchecked for full recursive `NextLevel=0` or checked for 1-level drill-down), **Read Values (GPV)**, **Edit Parameter (`SetParameterValues`)** (in Provisioning Mode, with **Queue & Summon**), and **Summon CPE (Connection Request)**. Use **Show Sensitive Values** (off by default) to inspect or copy unmasked credentials held in memory.
 - **CWMP Inspector** tab: inspect formatted SOAP/XML exchanges (redacted by default, with a **Show Sensitive Values** toggle for in-memory inspection) and copy payloads to clipboard.
 - **Logs** tab: filter by level/module, search, pause/resume, and export sanitized logs.
 

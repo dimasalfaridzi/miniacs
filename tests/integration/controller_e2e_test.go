@@ -17,6 +17,7 @@ import (
 	"miniacs/internal/device"
 	"miniacs/internal/dhcp"
 	"miniacs/internal/logging"
+	"miniacs/internal/queue"
 	"miniacs/internal/security"
 	"miniacs/tests/simulator"
 )
@@ -41,6 +42,19 @@ func freeDualPort(t *testing.T) int {
 		}
 		cand := pc.LocalAddr().(*net.UDPAddr).Port
 		ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cand))
+		_ = pc.Close()
+		if err == nil {
+			_ = ln.Close()
+			return cand
+		}
+	}
+	for cand := 15353; cand < 15553; cand++ {
+		addr := fmt.Sprintf("127.0.0.1:%d", cand)
+		pc, err := net.ListenPacket("udp4", addr)
+		if err != nil {
+			continue
+		}
+		ln, err := net.Listen("tcp4", addr)
 		_ = pc.Close()
 		if err == nil {
 			_ = ln.Close()
@@ -239,5 +253,128 @@ func TestControllerSummonAndRevealSensitiveToggle(t *testing.T) {
 	}
 	if got, _ := cpe.Param("Device.ManagementServer.URL"); got.Value != "http://summoned-acs.example.local:7547/" {
 		t.Fatalf("CPE URL was not updated via Summon: %+v", got)
+	}
+}
+
+func TestControllerFullTreeGPNAndCustomSetParameterValues(t *testing.T) {
+	acsPort := freeTCPPort(t)
+	dnsPort := freeDualPort(t)
+
+	cfg := config.Default()
+	cfg.Network.AdapterName = config.LoopbackAdapterName
+	cfg.DHCP.Enabled = false
+	cfg.DNS.Enabled = true
+	cfg.DNS.Port = dnsPort
+	cfg.ACS.Enabled = true
+	cfg.ACS.Port = acsPort
+	cfg.ACS.AutoReadManagementServer = true
+
+	logMgr := logging.NewManager(logging.Options{Level: logging.LevelDebug})
+	defer logMgr.Close()
+
+	ctrl := app.NewController(filepath.Join(t.TempDir(), "config.json"), cfg, logMgr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := ctrl.StartServices(ctx); err != nil {
+		t.Fatalf("StartServices: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = ctrl.StopServices(stopCtx)
+	}()
+
+	cpe := simulator.New(simulator.Options{
+		URL:          fmt.Sprintf("http://127.0.0.1:%d/", acsPort),
+		Model:        "tr181",
+		SerialNumber: "TREE-01",
+	})
+
+	sessionDone := make(chan error, 4)
+	_, stopCR, err := cpe.StartConnReqListener(ctx, func(res *simulator.SessionResult, sErr error) {
+		if sErr != nil {
+			sessionDone <- sErr
+			return
+		}
+		if res == nil || !res.Terminated {
+			sessionDone <- fmt.Errorf("unexpected session result: %+v", res)
+			return
+		}
+		sessionDone <- nil
+	})
+	if err != nil {
+		t.Fatalf("StartConnReqListener: %v", err)
+	}
+	defer stopCR()
+
+	// Initial Inform + auto-queued GPN/GPV ManagementServer.
+	if _, err := cpe.RunSession(ctx); err != nil {
+		t.Fatalf("initial RunSession: %v", err)
+	}
+
+	devKey := "001122-SimGateway-TREE-01"
+	// Queue full recursive GPN on Device. (NextLevel=false) and summon CPE.
+	if err := ctrl.QueueReadOnly(devKey, queue.KindGetParameterNames, "Device.", false); err != nil {
+		t.Fatalf("QueueReadOnly GPN: %v", err)
+	}
+	if _, err := ctrl.TriggerConnectionRequest(ctx, devKey, "", ""); err != nil {
+		t.Fatalf("Summon for GPN: %v", err)
+	}
+	select {
+	case err := <-sessionDone:
+		if err != nil {
+			t.Fatalf("GPN session failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for GPN session")
+	}
+
+	dev, _ := ctrl.Registry().Get(devKey)
+	provCodeEntry, ok := dev.Params["Device.DeviceInfo.ProvisioningCode"]
+	if !ok || provCodeEntry.Writable == nil || !*provCodeEntry.Writable {
+		t.Fatalf("expected Device.DeviceInfo.ProvisioningCode writable=true after full tree GPN, got %+v", provCodeEntry)
+	}
+	hwEntry := dev.Params["Device.DeviceInfo.HardwareVersion"]
+	if hwEntry.Writable == nil || *hwEntry.Writable {
+		t.Fatalf("expected HardwareVersion writable=false after full tree GPN, got %+v", hwEntry)
+	}
+
+	// Custom SetParameterValues must be blocked in Monitor mode.
+	_, err = ctrl.QueueSetParameterValues(devKey, []queue.SetParamItem{{
+		Name:  "Device.DeviceInfo.ProvisioningCode",
+		Value: "LAB-CUSTOM-99",
+		Type:  "xsd:string",
+	}})
+	if err == nil {
+		t.Fatal("expected QueueSetParameterValues blocked in Monitor mode")
+	}
+
+	// Switch to Provisioning mode, queue custom SPV, summon, and verify readback updated Registry & CPE.
+	ctrl.SetMode(config.ModeProvisioning)
+	if _, err := ctrl.QueueSetParameterValues(devKey, []queue.SetParamItem{{
+		Name:  "Device.DeviceInfo.ProvisioningCode",
+		Value: "LAB-CUSTOM-99",
+		Type:  "xsd:string",
+	}}); err != nil {
+		t.Fatalf("QueueSetParameterValues: %v", err)
+	}
+	if _, err := ctrl.TriggerConnectionRequest(ctx, devKey, "", ""); err != nil {
+		t.Fatalf("Summon for custom SPV: %v", err)
+	}
+	select {
+	case err := <-sessionDone:
+		if err != nil {
+			t.Fatalf("custom SPV session failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for custom SPV session")
+	}
+
+	if got, _ := cpe.Param("Device.DeviceInfo.ProvisioningCode"); got.Value != "LAB-CUSTOM-99" {
+		t.Fatalf("CPE ProvisioningCode not updated: %+v", got)
+	}
+	devAfter, _ := ctrl.Registry().Get(devKey)
+	if got := devAfter.Params["Device.DeviceInfo.ProvisioningCode"].Value; got != "LAB-CUSTOM-99" {
+		t.Fatalf("Registry ProvisioningCode not updated by readback: %q", got)
 	}
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.0-win7] - 2026-12-03
+
+### Added
+- Full CWMP Parameter Tree Explorer & Custom `SetParameterValues` Editor in Device Explorer (`internal/gui/tab_devices.go`):
+  - `NextLevel (1 level only)` toggle (unchecked by default for recursive `NextLevel=0` tree discovery), **Root** path button, search/filter bar, and live 500ms parameter cache refresh.
+  - Auto-queued `GetParameterNames` on `ManagementServer.` after `Inform` so `W`/`R` flags populate immediately.
+  - Arbitrary leaf parameter editing (`KindSetParameterValues` in `internal/queue`, `internal/cwmp/session.go`, `internal/app/controller.go`) gated by Provisioning Mode with XSD type selection and automatic `GetParameterValues` readback, plus **Queue & Summon**.
+  - Raised SOAP `maxXMLTokens` to `1,000,000` and default `MaxBodyBytes` to `4 MiB` (configurable up to `32 MiB`) for full CPE parameter trees.
+
 ## [1.1.0-win7] - 2026-12-03
 
 ### Added

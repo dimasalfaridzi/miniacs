@@ -184,7 +184,7 @@ func Default() Config {
 			Port:                     7547,
 			Path:                     "/",
 			SessionTimeoutSec:        30,
-			MaxBodyBytes:             1 << 20, // 1 MiB
+			MaxBodyBytes:             4 << 20, // 4 MiB
 			AutoReadManagementServer: true,
 			AllowListEnabled:         false,
 		},
@@ -386,8 +386,8 @@ func (c Config) Validate() error {
 	if c.ACS.SessionTimeoutSec < 5 || c.ACS.SessionTimeoutSec > 600 {
 		errs = append(errs, "ACS session timeout must be between 5 and 600 seconds")
 	}
-	if c.ACS.MaxBodyBytes < 4096 || c.ACS.MaxBodyBytes > 16<<20 {
-		errs = append(errs, "ACS max body bytes must be between 4096 and 16 MiB")
+	if c.ACS.MaxBodyBytes < 4096 || c.ACS.MaxBodyBytes > 32<<20 {
+		errs = append(errs, "ACS max body bytes must be between 4096 and 32 MiB")
 	}
 	if c.Queue.ExpirationMinutes < 1 || c.Queue.ExpirationMinutes > 10080 {
 		errs = append(errs, "queue expiration must be between 1 and 10080 minutes")

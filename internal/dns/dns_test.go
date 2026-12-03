@@ -70,6 +70,22 @@ func TestServiceUDPTCPOnLoopback(t *testing.T) {
 		}
 	}
 	if port == 0 {
+		for cand := 15653; cand < 15853; cand++ {
+			addr := fmt.Sprintf("127.0.0.1:%d", cand)
+			pc, err := net.ListenPacket("udp4", addr)
+			if err != nil {
+				continue
+			}
+			ln, err := net.Listen("tcp4", addr)
+			_ = pc.Close()
+			if err == nil {
+				_ = ln.Close()
+				port = cand
+				break
+			}
+		}
+	}
+	if port == 0 {
 		t.Fatal("failed to find free dual UDP+TCP port on 127.0.0.1")
 	}
 

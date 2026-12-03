@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -13,6 +15,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"miniacs/internal/app"
+	"miniacs/internal/config"
 	"miniacs/internal/cwmp"
 	"miniacs/internal/device"
 	"miniacs/internal/queue"
@@ -130,7 +133,7 @@ func newDevicesTab(w fyne.Window, ctrl *app.Controller) *devicesTab {
 		}
 	}
 
-	hint := widget.NewLabel("Click a column header to sort. Select a row to inspect parameters, trigger Connection Request (Summon), or queue read-only RPCs.")
+	hint := widget.NewLabel("Click a column header to sort. Select a row to explore/edit parameters, trigger Connection Request (Summon), or queue read-only RPCs.")
 	topBar := container.NewBorder(nil, nil, nil, t.chkReveal, hint)
 	t.root = container.NewBorder(topBar, nil, nil, nil, wrapCard("Detected CPE Devices", t.table))
 	return t
@@ -180,7 +183,7 @@ func (t *devicesTab) sortDevices() {
 	})
 }
 
-func (t *devicesTab) showDeviceDetail(d device.Device) {
+func formatDeviceSummary(d device.Device) string {
 	var evLines []string
 	for _, ev := range d.LastEvents {
 		evLines = append(evLines, fmt.Sprintf("%s (%s)", ev, cwmp.DescribeEventCode(ev)))
@@ -189,33 +192,83 @@ func (t *devicesTab) showDeviceDetail(d device.Device) {
 	if crURL == "" {
 		crURL = "(not reported)"
 	}
-	infoText := fmt.Sprintf(
-		"Device Key: %s\nManufacturer: %s (OUI: %s)\nProduct Class: %s | Serial: %s\nData Model: %s | CWMP: %s (%s)\nIP Address: %s\nHardware: %s | Software: %s\nConnectionRequestURL: %s\nProvisioningCode: %s\nInform Count: %d | First Seen: %s | Last Seen: %s\nLast Events: %s\nProvisioning Status: %s (%s)",
+	return fmt.Sprintf(
+		"Device Key: %s\nManufacturer: %s (OUI: %s) | Product Class: %s | Serial: %s\nData Model: %s | CWMP: %s (%s) | IP: %s\nHardware: %s | Software: %s | ProvisioningCode: %s\nConnectionRequestURL: %s\nInform Count: %d | First Seen: %s | Last Seen: %s\nLast Events: %s\nProvisioning Status: %s (%s)",
 		d.Key, d.Manufacturer, d.OUI, d.ProductClass, d.SerialNumber,
 		d.DataModel, d.CWMPVersion, d.CWMPNamespace, d.IPAddress,
-		d.HardwareVersion, d.SoftwareVersion, crURL, d.ProvisioningCode,
+		d.HardwareVersion, d.SoftwareVersion, d.ProvisioningCode, crURL,
 		d.InformCount, d.FirstSeen.Format("2006-01-02 15:04:05"), d.LastSeen.Format("2006-01-02 15:04:05"),
 		strings.Join(evLines, "; "), d.ProvisionStatus, d.ProvisionNote,
 	)
+}
+
+func (t *devicesTab) showDeviceDetail(initial device.Device) {
+	var stateMu sync.RWMutex
+	curDev := initial
+	var filteredNames []string
+	selectedRow := -1
 
 	infoBox := widget.NewMultiLineEntry()
-	infoBox.SetText(infoText)
+	infoBox.SetText(formatDeviceSummary(curDev))
 	infoBox.Disable()
-	infoBox.SetMinRowsVisible(7)
+	infoBox.SetMinRowsVisible(6)
 
-	paramNames := make([]string, 0, len(d.Params))
-	for k := range d.Params {
-		paramNames = append(paramNames, k)
+	searchEntry := widget.NewEntry()
+	searchEntry.SetPlaceHolder("Filter parameters by name or value...")
+	lblCount := widget.NewLabel("")
+
+	pathEntry := widget.NewEntry()
+	rootPrefix := curDev.DataModel.RootPrefix()
+	if rootPrefix == "" {
+		rootPrefix = "Device."
 	}
-	sort.Strings(paramNames)
+	pathEntry.SetText(rootPrefix)
 
-	selectedRow := -1
-	var paramTable *widget.Table
-	paramTable = simpleTable([]string{"Parameter Name", "R/W", "Value"}, []float32{360, 45, 320}, func() [][]string {
+	editName := widget.NewEntry()
+	editName.SetPlaceHolder("Leaf parameter name (click a row above or type full path)")
+	editValue := widget.NewEntry()
+	editValue.SetPlaceHolder("New value")
+	editType := widget.NewSelect([]string{"xsd:string", "xsd:boolean", "xsd:unsignedInt", "xsd:int"}, nil)
+	editType.SetSelected("xsd:string")
+
+	rebuildFiltered := func() {
+		q := strings.ToLower(strings.TrimSpace(searchEntry.Text))
 		reveal := t.ctrl.RevealSensitive()
-		rows := make([][]string, len(paramNames))
-		for i, k := range paramNames {
-			e := d.Params[k]
+
+		stateMu.RLock()
+		params := curDev.Params
+		stateMu.RUnlock()
+
+		all := make([]string, 0, len(params))
+		for k := range params {
+			all = append(all, k)
+		}
+		sort.Strings(all)
+
+		out := make([]string, 0, len(all))
+		for _, k := range all {
+			if q == "" || strings.Contains(strings.ToLower(k), q) || strings.Contains(strings.ToLower(params[k].DisplayValue(reveal)), q) {
+				out = append(out, k)
+			}
+		}
+		stateMu.Lock()
+		filteredNames = out
+		stateMu.Unlock()
+		lblCount.SetText(fmt.Sprintf("%d / %d", len(out), len(all)))
+	}
+	rebuildFiltered()
+
+	var paramTable *widget.Table
+	paramTable = simpleTable([]string{"Parameter Name", "R/W", "Value"}, []float32{370, 45, 340}, func() [][]string {
+		reveal := t.ctrl.RevealSensitive()
+		stateMu.RLock()
+		names := append([]string(nil), filteredNames...)
+		params := curDev.Params
+		stateMu.RUnlock()
+
+		rows := make([][]string, len(names))
+		for i, k := range names {
+			e := params[k]
 			writ := "?"
 			if e.Writable != nil {
 				if *e.Writable {
@@ -228,30 +281,100 @@ func (t *devicesTab) showDeviceDetail(d device.Device) {
 		}
 		return rows
 	}, func(row int) {
+		stateMu.RLock()
+		if row < 0 || row >= len(filteredNames) {
+			stateMu.RUnlock()
+			return
+		}
 		selectedRow = row
+		name := filteredNames[row]
+		entry := curDev.Params[name]
+		stateMu.RUnlock()
+
+		if strings.HasSuffix(name, ".") {
+			pathEntry.SetText(name)
+		} else {
+			val := entry.DisplayValue(t.ctrl.RevealSensitive())
+			editName.SetText(name)
+			editValue.SetText(val)
+			editType.SetSelected(inferXSDType(name, val))
+		}
 	})
+
+	searchEntry.OnChanged = func(string) {
+		rebuildFiltered()
+		paramTable.Refresh()
+	}
 
 	chkModalReveal := widget.NewCheck("Show Sensitive Values", func(checked bool) {
 		t.ctrl.SetRevealSensitive(checked)
+		rebuildFiltered()
 		paramTable.Refresh()
 	})
 	chkModalReveal.SetChecked(t.ctrl.RevealSensitive())
 
 	btnCopyParam := widget.NewButton("Copy Selected Value", func() {
-		if selectedRow < 0 || selectedRow >= len(paramNames) {
+		stateMu.RLock()
+		idx := selectedRow
+		var name, val string
+		if idx >= 0 && idx < len(filteredNames) {
+			name = filteredNames[idx]
+			val = curDev.Params[name].DisplayValue(t.ctrl.RevealSensitive())
+		}
+		stateMu.RUnlock()
+		if name == "" {
 			dialog.ShowInformation("Select Parameter", "Click a parameter row first.", t.w)
 			return
 		}
-		name := paramNames[selectedRow]
-		val := d.Params[name].DisplayValue(t.ctrl.RevealSensitive())
 		if t.w != nil && t.w.Clipboard() != nil {
 			t.w.Clipboard().SetContent(val)
 			dialog.ShowInformation("Copied", fmt.Sprintf("Copied value of %s to clipboard.", name), t.w)
 		}
 	})
 
+	// Tree / Subtree Query controls
+	chkNextLevel := widget.NewCheck("NextLevel (1 level only)", nil)
+	chkNextLevel.SetChecked(false) // Default unchecked = recursive full subtree (NextLevel=0)
+
+	btnRoot := widget.NewButton("Root", func() {
+		stateMu.RLock()
+		rp := curDev.DataModel.RootPrefix()
+		stateMu.RUnlock()
+		if rp == "" {
+			rp = "Device."
+		}
+		pathEntry.SetText(rp)
+	})
+	btnGPN := widget.NewButton("Discover Tree (GPN)", func() {
+		p := strings.TrimSpace(pathEntry.Text)
+		if err := t.ctrl.QueueReadOnly(curDev.Key, queue.KindGetParameterNames, p, chkNextLevel.Checked); err != nil {
+			dialog.ShowError(err, t.w)
+			return
+		}
+		modeDesc := "recursive NextLevel=0"
+		if chkNextLevel.Checked {
+			modeDesc = "NextLevel=1"
+		}
+		dialog.ShowInformation("Queued", fmt.Sprintf("GetParameterNames (%s) queued for %q.", modeDesc, p), t.w)
+	})
+	btnGPV := widget.NewButton("Read Values (GPV)", func() {
+		p := strings.TrimSpace(pathEntry.Text)
+		if err := t.ctrl.QueueReadOnly(curDev.Key, queue.KindGetParameterValues, p, false); err != nil {
+			dialog.ShowError(err, t.w)
+			return
+		}
+		dialog.ShowInformation("Queued", fmt.Sprintf("GetParameterValues queued for %q.", p), t.w)
+	})
+	btnRPC := widget.NewButton("GetRPCMethods", func() {
+		if err := t.ctrl.QueueReadOnly(curDev.Key, queue.KindGetRPCMethods, "", false); err != nil {
+			dialog.ShowError(err, t.w)
+			return
+		}
+		dialog.ShowInformation("Queued", "Read-only GetRPCMethods queued.", t.w)
+	})
+
 	// Summon (TR-069 Connection Request) controls
-	defUser, defPass := d.ConnectionRequestCreds()
+	defUser, defPass := curDev.ConnectionRequestCreds()
 	crUser := widget.NewEntry()
 	crUser.SetPlaceHolder("ConnectionRequestUsername (optional)")
 	crUser.SetText(defUser)
@@ -262,65 +385,164 @@ func (t *devicesTab) showDeviceDetail(d device.Device) {
 		crPass.Password = !show
 		crPass.Refresh()
 	})
-	btnSummon := widget.NewButton("Summon CPE (Connection Request)", func() {
+	btnSummon := widget.NewButton("Summon CPE", func() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
-			res, err := t.ctrl.TriggerConnectionRequest(ctx, d.Key, strings.TrimSpace(crUser.Text), crPass.Text)
+			res, err := t.ctrl.TriggerConnectionRequest(ctx, curDev.Key, strings.TrimSpace(crUser.Text), crPass.Text)
 			if err != nil {
 				dialog.ShowError(err, t.w)
 				return
 			}
 			dialog.ShowInformation("Connection Request Sent",
-				fmt.Sprintf("CPE responded HTTP %d (auth=%s, %s).\nWatch Devices / CWMP Inspector for the CPE's 6 CONNECTION REQUEST Inform.",
+				fmt.Sprintf("CPE responded HTTP %d (auth=%s, %s).\nTree/values will refresh automatically as the session completes.",
 					res.StatusCode, res.AuthUsed, res.Latency.Round(time.Millisecond)), t.w)
 		}()
 	})
 	btnSummon.Importance = widget.HighImportance
-	if d.ConnectionRequestURL == "" {
+	if curDev.ConnectionRequestURL == "" {
 		btnSummon.Disable()
 	}
 
-	summonBar := container.NewVBox(
-		container.NewGridWithColumns(3, crUser, container.NewBorder(nil, nil, nil, chkShowCRPass, crPass), btnSummon),
+	// Custom SetParameterValues editor
+	queueCustomSPV := func(alsoSummon bool) {
+		if t.ctrl.Mode() != config.ModeProvisioning {
+			dialog.ShowInformation("Monitor Mode Active", "Switch to Provisioning mode on the Dashboard before modifying CPE parameters.", t.w)
+			return
+		}
+		name := strings.TrimSpace(editName.Text)
+		val := editValue.Text
+		typ := editType.Selected
+		if typ == "" {
+			typ = "xsd:string"
+		}
+		if name == "" || strings.HasSuffix(name, ".") {
+			dialog.ShowError(fmt.Errorf("enter a valid leaf parameter path (not ending with '.')"), t.w)
+			return
+		}
+
+		warnRO := ""
+		stateMu.RLock()
+		if e, ok := curDev.Params[name]; ok && e.Writable != nil && !*e.Writable {
+			warnRO = "\n\nWARNING: Device reported this parameter as Read-Only (R). The CPE will likely reject this write with CWMP Fault 9008."
+		}
+		stateMu.RUnlock()
+
+		action := "Queue SetParameterValues"
+		if alsoSummon {
+			action = "Queue SetParameterValues & Summon CPE"
+		}
+		dialog.ShowConfirm("Confirm Parameter Write",
+			fmt.Sprintf("%s on %s:\n\nPath: %s\nType: %s\nValue: %s%s", action, curDev.Key, name, typ, val, warnRO),
+			func(ok bool) {
+				if !ok {
+					return
+				}
+				tk, err := t.ctrl.QueueSetParameterValues(curDev.Key, []queue.SetParamItem{{
+					Name:  name,
+					Value: val,
+					Type:  typ,
+				}})
+				if err != nil {
+					dialog.ShowError(err, t.w)
+					return
+				}
+				if alsoSummon {
+					go func() {
+						ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+						defer cancel()
+						res, sErr := t.ctrl.TriggerConnectionRequest(ctx, curDev.Key, strings.TrimSpace(crUser.Text), crPass.Text)
+						if sErr != nil {
+							dialog.ShowError(fmt.Errorf("task %s queued, but Summon failed: %w", tk.ID, sErr), t.w)
+							return
+						}
+						dialog.ShowInformation("Queued & Summoned",
+							fmt.Sprintf("Task %s queued and CPE summoned (HTTP %d, auth=%s).", tk.ID, res.StatusCode, res.AuthUsed), t.w)
+					}()
+				} else {
+					dialog.ShowInformation("Queued", fmt.Sprintf("SetParameterValues task %s queued for next CPE session.", tk.ID), t.w)
+				}
+			}, t.w)
+	}
+
+	btnQueueSPV := widget.NewButton("Queue SetParameterValues", func() { queueCustomSPV(false) })
+	btnQueueSummonSPV := widget.NewButton("Queue & Summon", func() { queueCustomSPV(true) })
+	btnQueueSummonSPV.Importance = widget.HighImportance
+	if curDev.ConnectionRequestURL == "" {
+		btnQueueSummonSPV.Disable()
+	}
+
+	summonBar := container.NewGridWithColumns(3, crUser, container.NewBorder(nil, nil, nil, chkShowCRPass, crPass), btnSummon)
+	rpcBar := container.NewVBox(
+		container.NewBorder(nil, nil, widget.NewLabel("Path:"), container.NewHBox(btnRoot, chkNextLevel), pathEntry),
+		container.NewHBox(btnGPN, btnGPV, btnRPC),
+	)
+	editBar := container.NewVBox(
+		container.NewGridWithColumns(2, editName, container.NewBorder(nil, nil, nil, editType, editValue)),
+		container.NewHBox(btnQueueSPV, btnQueueSummonSPV),
 	)
 
-	pathEntry := widget.NewEntry()
-	rootPrefix := d.DataModel.RootPrefix()
-	if rootPrefix == "" {
-		rootPrefix = "Device."
-	}
-	pathEntry.SetText(rootPrefix + "ManagementServer.")
-
-	btnGPV := widget.NewButton("Queue GetParameterValues", func() {
-		if err := t.ctrl.QueueReadOnly(d.Key, queue.KindGetParameterValues, strings.TrimSpace(pathEntry.Text), false); err != nil {
-			dialog.ShowError(err, t.w)
-			return
-		}
-		dialog.ShowInformation("Queued", "Read-only GetParameterValues queued for next CPE session.", t.w)
-	})
-	btnGPN := widget.NewButton("Queue GetParameterNames", func() {
-		if err := t.ctrl.QueueReadOnly(d.Key, queue.KindGetParameterNames, strings.TrimSpace(pathEntry.Text), true); err != nil {
-			dialog.ShowError(err, t.w)
-			return
-		}
-		dialog.ShowInformation("Queued", "Read-only GetParameterNames queued for next CPE session.", t.w)
-	})
-	btnRPC := widget.NewButton("Queue GetRPCMethods", func() {
-		if err := t.ctrl.QueueReadOnly(d.Key, queue.KindGetRPCMethods, "", false); err != nil {
-			dialog.ShowError(err, t.w)
-			return
-		}
-		dialog.ShowInformation("Queued", "Read-only GetRPCMethods queued for next CPE session.", t.w)
-	})
-
-	rpcBar := container.NewBorder(nil, nil, widget.NewLabel("Path:"), container.NewHBox(btnGPV, btnGPN, btnRPC), pathEntry)
-	paramHeader := container.NewHBox(makeSectionHeader("Cached Parameters"), widget.NewSeparator(), chkModalReveal, btnCopyParam)
-	paramPanel := container.NewBorder(paramHeader, nil, nil, nil, paramTable)
-	bottom := container.NewVBox(wrapCard("Summon (TR-069 Connection Request)", summonBar), rpcBar)
+	paramToolbar := container.NewBorder(
+		nil, nil,
+		container.NewHBox(makeSectionHeader("Parameter Tree"), lblCount),
+		container.NewHBox(chkModalReveal, btnCopyParam),
+		searchEntry,
+	)
+	paramPanel := container.NewBorder(paramToolbar, nil, nil, nil, paramTable)
+	bottom := container.NewVBox(
+		wrapCard("Query Parameter Tree (Read-Only)", rpcBar),
+		wrapCard("Edit Parameter (Provisioning Mode Only)", editBar),
+		wrapCard("Summon (TR-069 Connection Request)", summonBar),
+	)
 
 	content := container.NewBorder(infoBox, bottom, nil, nil, paramPanel)
-	dlg := dialog.NewCustom("Device Details — "+d.Key, "Close", content, t.w)
-	dlg.Resize(fyne.NewSize(880, 640))
+	dlg := dialog.NewCustom("Device Explorer — "+curDev.Key, "Close", content, t.w)
+	dlg.Resize(fyne.NewSize(960, 740))
+
+	// Live-refresh parameter cache and device info while modal is open.
+	doneCh := make(chan struct{})
+	dlg.SetOnClosed(func() {
+		select {
+		case <-doneCh:
+		default:
+			close(doneCh)
+		}
+	})
+	go func() {
+		tk := time.NewTicker(500 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-doneCh:
+				return
+			case <-tk.C:
+				updated, ok := t.ctrl.Registry().Get(initial.Key)
+				if !ok {
+					continue
+				}
+				stateMu.Lock()
+				curDev = updated
+				stateMu.Unlock()
+				infoBox.SetText(formatDeviceSummary(updated))
+				rebuildFiltered()
+				paramTable.Refresh()
+			}
+		}
+	}()
+
 	dlg.Show()
+}
+
+func inferXSDType(name, val string) string {
+	lowName := strings.ToLower(name)
+	lowVal := strings.ToLower(strings.TrimSpace(val))
+	if strings.HasSuffix(lowName, "enable") || lowVal == "true" || lowVal == "false" {
+		return "xsd:boolean"
+	}
+	if _, err := strconv.ParseUint(strings.TrimSpace(val), 10, 32); err == nil {
+		if strings.Contains(lowName, "interval") || strings.Contains(lowName, "port") || strings.Contains(lowName, "mtu") || strings.Contains(lowName, "count") {
+			return "xsd:unsignedInt"
+		}
+	}
+	return "xsd:string"
 }

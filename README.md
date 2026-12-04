@@ -19,7 +19,7 @@ This `win7` branch targets **Windows 7 SP1, 8.1, 10, and 11 (AMD64)** using **Go
 Requires Go 1.20.14 (`go1.20.14 download`), MSYS2 MinGW-w64 (`C:\msys64\mingw64\bin`), and `scripts\env.ps1` (which automatically prepends `C:\msys64\mingw64\bin` and Go 1.20.14 for the build process).
 
 ```powershell
-Set-Location -LiteralPath 'D:\##KLCBS-DEV##\miniacs'
+Set-Location -LiteralPath '~\miniacs'
 .\scripts\test.ps1 -Race
 .\scripts\build.ps1 -Version 1.4.0-win7 -IncludeMesa
 ```

@@ -246,7 +246,7 @@ func (m *SessionManager) HandleHTTP(r *http.Request, body []byte) (status int, s
 	if env.GetParameterValuesResp != nil {
 		updates := make([]device.ParamUpdate, 0, len(env.GetParameterValuesResp.ParameterList))
 		for _, p := range env.GetParameterValuesResp.ParameterList {
-			updates = append(updates, device.ParamUpdate{Name: p.Name, Value: p.Value})
+			updates = append(updates, device.ParamUpdate{Name: p.Name, Value: p.Value, Type: p.Type})
 		}
 		m.opts.Registry.UpdateParams(devKey, updates, now)
 	}
@@ -395,7 +395,7 @@ func (m *SessionManager) handleInform(cookieSID, remoteIP, remoteAddr string, en
 	}
 	params := make([]device.ParamUpdate, 0, len(inf.ParameterList))
 	for _, p := range inf.ParameterList {
-		params = append(params, device.ParamUpdate{Name: p.Name, Value: p.Value})
+		params = append(params, device.ParamUpdate{Name: p.Name, Value: p.Value, Type: p.Type})
 	}
 
 	dev, isNew := m.opts.Registry.UpsertFromInform(device.InformInfo{
@@ -439,28 +439,57 @@ func (m *SessionManager) handleInform(cookieSID, remoteIP, remoteAddr string, en
 			ExpiresAt:  exp,
 			DedupKey:   queue.ComputeDedupKey(devKey, queue.KindGetParameterNames, "root-nextlevel"),
 		}, now)
-	} else if acsCfg.AutoReadManagementServer {
+	} else {
 		root := dev.DataModel.RootPrefix()
-		if _, ok := dev.Params[root+"ManagementServer.URL"]; !ok {
+		isBoot := false
+		for _, ev := range events {
+			if ev == "0 BOOTSTRAP" || ev == "1 BOOT" {
+				isBoot = true
+				break
+			}
+		}
+		if acsCfg.AutoDiscoverTree && (isNew || (isBoot && len(dev.Params) < 20)) {
 			_, _ = m.opts.Queue.Enqueue(queue.Task{
 				DeviceKey:  devKey,
 				Kind:       queue.KindGetParameterNames,
 				ReadOnly:   true,
-				ParamPath:  root + "ManagementServer.",
-				NextLevel:  true,
+				ParamPath:  root,
+				NextLevel:  false,
 				MaxRetries: qCfg.MaxRetries,
 				ExpiresAt:  exp,
-				DedupKey:   queue.ComputeDedupKey(devKey, queue.KindGetParameterNames, root+"ManagementServer."),
+				DedupKey:   queue.ComputeDedupKey(devKey, queue.KindGetParameterNames, "auto-tree:"+root),
 			}, now)
 			_, _ = m.opts.Queue.Enqueue(queue.Task{
 				DeviceKey:  devKey,
 				Kind:       queue.KindGetParameterValues,
 				ReadOnly:   true,
-				ParamNames: []string{root + "ManagementServer."},
+				ParamNames: []string{root},
 				MaxRetries: qCfg.MaxRetries,
 				ExpiresAt:  exp,
-				DedupKey:   queue.ComputeDedupKey(devKey, queue.KindGetParameterValues, root+"ManagementServer."),
+				DedupKey:   queue.ComputeDedupKey(devKey, queue.KindGetParameterValues, "auto-tree:"+root),
 			}, now)
+		} else if acsCfg.AutoReadManagementServer {
+			if _, ok := dev.Params[root+"ManagementServer.URL"]; !ok {
+				_, _ = m.opts.Queue.Enqueue(queue.Task{
+					DeviceKey:  devKey,
+					Kind:       queue.KindGetParameterNames,
+					ReadOnly:   true,
+					ParamPath:  root + "ManagementServer.",
+					NextLevel:  true,
+					MaxRetries: qCfg.MaxRetries,
+					ExpiresAt:  exp,
+					DedupKey:   queue.ComputeDedupKey(devKey, queue.KindGetParameterNames, root+"ManagementServer."),
+				}, now)
+				_, _ = m.opts.Queue.Enqueue(queue.Task{
+					DeviceKey:  devKey,
+					Kind:       queue.KindGetParameterValues,
+					ReadOnly:   true,
+					ParamNames: []string{root + "ManagementServer."},
+					MaxRetries: qCfg.MaxRetries,
+					ExpiresAt:  exp,
+					DedupKey:   queue.ComputeDedupKey(devKey, queue.KindGetParameterValues, root+"ManagementServer."),
+				}, now)
+			}
 		}
 	}
 
@@ -665,7 +694,7 @@ func (m *SessionManager) newBuiltinJob(t *queue.Task) ActiveJob {
 	}
 	switch t.Kind {
 	case queue.KindSetParameterValues:
-		return newSetParamJob(t)
+		return newSetParamJob(t, m.opts.Registry)
 	case queue.KindAddObject:
 		return &addObjectJob{task: t, reg: m.opts.Registry}
 	case queue.KindDeleteObject:
@@ -832,16 +861,17 @@ func (j *downloadJob) Next(cwmpNS, msgID string, resp *ParsedEnvelope) ([]byte, 
 
 type setParamJob struct {
 	task      *queue.Task
+	reg       *device.Registry
 	step      int // 0=init, 1=awaitSPV, 2=awaitReadback
 	spvStatus int
 	readNames []string
 }
 
-func newSetParamJob(t *queue.Task) ActiveJob {
+func newSetParamJob(t *queue.Task, reg *device.Registry) ActiveJob {
 	if t == nil || t.Kind != queue.KindSetParameterValues || len(t.SetParams) == 0 {
 		return nil
 	}
-	return &setParamJob{task: t}
+	return &setParamJob{task: t, reg: reg}
 }
 
 func (j *setParamJob) Next(cwmpNS, msgID string, resp *ParsedEnvelope) ([]byte, string, bool, TaskOutcome) {
@@ -875,6 +905,11 @@ func (j *setParamJob) Next(cwmpNS, msgID string, resp *ParsedEnvelope) ([]byte, 
 			return nil, "", true, TaskOutcome{Result: fmt.Sprintf("Expected SetParameterValuesResponse, got %s", resp.Method)}
 		}
 		j.spvStatus = resp.SetParameterValuesResp.Status
+		if j.reg != nil {
+			for _, p := range j.task.SetParams {
+				j.reg.SetRawParam(j.task.DeviceKey, p.Name, p.Value, p.Type)
+			}
+		}
 		if len(j.readNames) > 0 {
 			j.step = 2
 			return BuildGetParameterValues(cwmpNS, msgID, j.readNames), "GetParameterValues", false, TaskOutcome{}

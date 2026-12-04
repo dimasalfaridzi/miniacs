@@ -40,10 +40,55 @@ type EventStruct struct {
 	CommandKey string `xml:"CommandKey"`
 }
 
-// ParameterValueStruct represents a CWMP parameter name/value pair.
+// ParameterValueStruct represents a CWMP parameter name/value pair and optional XSD type.
 type ParameterValueStruct struct {
 	Name  string `xml:"Name"`
 	Value string `xml:"Value"`
+	Type  string `xml:"-"`
+}
+
+// UnmarshalXML decodes Name, Value, and any xsi:type attribute on the <Value> element.
+func (p *ParameterValueStruct) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	for {
+		tok, err := d.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "Name":
+				var s string
+				if err := d.DecodeElement(&s, &t); err != nil {
+					return err
+				}
+				p.Name = s
+			case "Value":
+				for _, attr := range t.Attr {
+					if attr.Name.Local == "type" && attr.Value != "" {
+						p.Type = attr.Value
+					}
+				}
+				var s string
+				if err := d.DecodeElement(&s, &t); err != nil {
+					return err
+				}
+				p.Value = s
+			default:
+				if err := d.Skip(); err != nil {
+					return err
+				}
+			}
+		case xml.EndElement:
+			if t.Name == start.Name {
+				return nil
+			}
+		}
+	}
+	return nil
 }
 
 // ParameterInfoStruct represents a TR-069 GetParameterNames entry.

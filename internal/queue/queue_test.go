@@ -121,4 +121,16 @@ func TestQueueModesDeduplicationAndExpiration(t *testing.T) {
 			t.Fatalf("expected StatusExpired, got %s", tk.Status)
 		}
 	}
+
+	// Retry expired task.
+	retried, err := q.Retry(expTask.ID, now.Add(11*time.Second), now.Add(20*time.Minute))
+	if err != nil {
+		t.Fatalf("Retry failed: %v", err)
+	}
+	if retried.ID == expTask.ID || retried.Status != StatusPending || retried.Retries != 0 {
+		t.Fatalf("unexpected retried task: %+v", retried)
+	}
+	if _, err := q.Retry(retried.ID, now.Add(12*time.Second), time.Time{}); err == nil {
+		t.Fatal("expected retrying Pending task to fail")
+	}
 }

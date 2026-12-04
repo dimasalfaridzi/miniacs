@@ -75,15 +75,152 @@ type DNSConfig struct {
 	Records        []DNSRecord `json:"records"`
 }
 
+// ConnReqCred stores per-device Connection Request credentials.
+// Plaintext passwords are never marshaled to JSON; only DPAPI ciphertext is stored.
+type ConnReqCred struct {
+	Username      string `json:"username"`
+	PasswordDPAPI string `json:"password_dpapi,omitempty"`
+	passwordPlain string `json:"-"`
+}
+
 type ACSConfig struct {
-	Enabled                  bool     `json:"enabled"`
-	Port                     int      `json:"port"`
-	Path                     string   `json:"path"`
-	SessionTimeoutSec        int      `json:"session_timeout_sec"`
-	MaxBodyBytes             int64    `json:"max_body_bytes"`
-	AutoReadManagementServer bool     `json:"auto_read_management_server"`
-	AllowListEnabled         bool     `json:"allow_list_enabled"`
-	AllowListSerials         []string `json:"allow_list_serials"`
+	Enabled                  bool                   `json:"enabled"`
+	Port                     int                    `json:"port"`
+	Path                     string                 `json:"path"`
+	SessionTimeoutSec        int                    `json:"session_timeout_sec"`
+	MaxBodyBytes             int64                  `json:"max_body_bytes"`
+	AutoReadManagementServer bool                   `json:"auto_read_management_server"`
+	AutoSummon               bool                   `json:"auto_summon"`
+	AutoDiscoverTree         bool                   `json:"auto_discover_tree"`
+	DefaultConnReqUser       string                 `json:"default_connreq_user,omitempty"`
+	DefaultConnReqPassDPAPI  string                 `json:"default_connreq_pass_dpapi,omitempty"`
+	defaultConnReqPassPlain  string                 `json:"-"`
+	ConnReqCreds             map[string]ConnReqCred `json:"connreq_creds,omitempty"`
+	AllowListEnabled         bool                   `json:"allow_list_enabled"`
+	AllowListSerials         []string               `json:"allow_list_serials"`
+}
+
+// SetDefaultConnReq sets default lab Connection Request credentials using DPAPI for the password.
+func (a *ACSConfig) SetDefaultConnReq(user, pass string) error {
+	a.DefaultConnReqUser = strings.TrimSpace(user)
+	a.defaultConnReqPassPlain = pass
+	if pass == "" {
+		a.DefaultConnReqPassDPAPI = ""
+		return nil
+	}
+	security.RegisterSecret(pass)
+	enc, err := security.ProtectString(pass)
+	if err != nil {
+		return err
+	}
+	a.DefaultConnReqPassDPAPI = enc
+	return nil
+}
+
+// DefaultConnReq returns the decrypted default lab Connection Request credentials.
+func (a *ACSConfig) DefaultConnReq() (user, pass string, err error) {
+	if a.defaultConnReqPassPlain != "" {
+		return a.DefaultConnReqUser, a.defaultConnReqPassPlain, nil
+	}
+	if a.DefaultConnReqPassDPAPI == "" {
+		return a.DefaultConnReqUser, "", nil
+	}
+	plain, err := security.UnprotectString(a.DefaultConnReqPassDPAPI)
+	if err != nil {
+		return a.DefaultConnReqUser, "", err
+	}
+	a.defaultConnReqPassPlain = plain
+	if plain != "" {
+		security.RegisterSecret(plain)
+	}
+	return a.DefaultConnReqUser, plain, nil
+}
+
+// SetDeviceConnReq stores per-device Connection Request credentials using DPAPI for the password.
+func (a *ACSConfig) SetDeviceConnReq(key, user, pass string) error {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return errors.New("device key required")
+	}
+	user = strings.TrimSpace(user)
+	if user == "" && pass == "" {
+		if a.ConnReqCreds != nil {
+			delete(a.ConnReqCreds, key)
+		}
+		return nil
+	}
+	if a.ConnReqCreds == nil {
+		a.ConnReqCreds = make(map[string]ConnReqCred)
+	}
+	cred := ConnReqCred{
+		Username:      user,
+		passwordPlain: pass,
+	}
+	if pass != "" {
+		security.RegisterSecret(pass)
+		enc, err := security.ProtectString(pass)
+		if err != nil {
+			return err
+		}
+		cred.PasswordDPAPI = enc
+	}
+	a.ConnReqCreds[key] = cred
+	return nil
+}
+
+// DeviceConnReq returns decrypted per-device Connection Request credentials if configured.
+func (a *ACSConfig) DeviceConnReq(key string) (user, pass string, ok bool) {
+	if a.ConnReqCreds == nil {
+		return "", "", false
+	}
+	cred, exists := a.ConnReqCreds[key]
+	if !exists {
+		return "", "", false
+	}
+	if cred.passwordPlain != "" {
+		return cred.Username, cred.passwordPlain, true
+	}
+	if cred.PasswordDPAPI != "" {
+		plain, err := security.UnprotectString(cred.PasswordDPAPI)
+		if err == nil {
+			cred.passwordPlain = plain
+			if plain != "" {
+				security.RegisterSecret(plain)
+			}
+			a.ConnReqCreds[key] = cred
+			return cred.Username, plain, true
+		}
+	}
+	return cred.Username, "", true
+}
+
+// NormalizeUIScale clamps UI scale to [0.7, 2.0], defaulting zero or negative to 1.0.
+func NormalizeUIScale(s float64) float64 {
+	if s <= 0 {
+		return 1.0
+	}
+	if s < 0.7 {
+		return 0.7
+	}
+	if s > 2.0 {
+		return 2.0
+	}
+	return s
+}
+
+// Clone returns a deep copy of Config safe for concurrent modification.
+func (c Config) Clone() Config {
+	cp := c
+	cp.DNS.Records = append([]DNSRecord(nil), c.DNS.Records...)
+	cp.ACS.AllowListSerials = append([]string(nil), c.ACS.AllowListSerials...)
+	if c.ACS.ConnReqCreds != nil {
+		cp.ACS.ConnReqCreds = make(map[string]ConnReqCred, len(c.ACS.ConnReqCreds))
+		for k, v := range c.ACS.ConnReqCreds {
+			cp.ACS.ConnReqCreds[k] = v
+		}
+	}
+	cp.Profiles = append([]ProfileConfig(nil), c.Profiles...)
+	return cp
 }
 
 type QueueConfig struct {
@@ -92,9 +229,10 @@ type QueueConfig struct {
 }
 
 type GUIConfig struct {
-	Theme        string `json:"theme"`
-	WindowWidth  int    `json:"window_width"`
-	WindowHeight int    `json:"window_height"`
+	Theme        string  `json:"theme"`
+	UIScale      float64 `json:"ui_scale"`
+	WindowWidth  int     `json:"window_width"`
+	WindowHeight int     `json:"window_height"`
 }
 
 type LoggingConfig struct {
@@ -186,6 +324,8 @@ func Default() Config {
 			SessionTimeoutSec:        30,
 			MaxBodyBytes:             4 << 20, // 4 MiB
 			AutoReadManagementServer: true,
+			AutoSummon:               true,
+			AutoDiscoverTree:         true,
 			AllowListEnabled:         false,
 		},
 		Queue: QueueConfig{
@@ -194,8 +334,9 @@ func Default() Config {
 		},
 		GUI: GUIConfig{
 			Theme:        "system",
-			WindowWidth:  1200,
-			WindowHeight: 800,
+			UIScale:      1.0,
+			WindowWidth:  1024,
+			WindowHeight: 680,
 		},
 		Logging: LoggingConfig{
 			Level:       "INFO",
@@ -238,6 +379,11 @@ func Load(path string) (Config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	cfg.GUI.UIScale = NormalizeUIScale(cfg.GUI.UIScale)
+	_, _, _ = cfg.ACS.DefaultConnReq()
+	for k := range cfg.ACS.ConnReqCreds {
+		_, _, _ = cfg.ACS.DeviceConnReq(k)
+	}
 	for i := range cfg.Profiles {
 		_, _ = cfg.Profiles[i].GetPassword()
 	}
@@ -246,6 +392,7 @@ func Load(path string) (Config, error) {
 
 // Save atomically writes cfg as indented JSON to path.
 func Save(path string, cfg Config) error {
+	cfg.GUI.UIScale = NormalizeUIScale(cfg.GUI.UIScale)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}

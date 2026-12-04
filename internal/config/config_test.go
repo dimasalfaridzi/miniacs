@@ -79,3 +79,61 @@ func TestAtomicSaveAndDPAPIPasswordProtection(t *testing.T) {
 		t.Fatalf("password mismatch after Load: got %q, want %q", got, secret)
 	}
 }
+
+func TestConnReqDPAPIRoundTripAndLegacyDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+
+	cfg := Default()
+	defPass := "DefaultCR-Secret!"
+	devPass := "DeviceCR-Secret!"
+	if err := cfg.ACS.SetDefaultConnReq("lab-default", defPass); err != nil {
+		t.Fatalf("SetDefaultConnReq: %v", err)
+	}
+	if err := cfg.ACS.SetDeviceConnReq("001122-IGD-SN1", "dev-user", devPass); err != nil {
+		t.Fatalf("SetDeviceConnReq: %v", err)
+	}
+	cfg.GUI.UIScale = 1.25
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), defPass) || strings.Contains(string(raw), devPass) {
+		t.Fatalf("plaintext ConnectionRequest password leaked in JSON:\n%s", string(raw))
+	}
+
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	du, dp, err := loaded.ACS.DefaultConnReq()
+	if err != nil || du != "lab-default" || dp != defPass {
+		t.Fatalf("default ConnReq mismatch: u=%q p=%q err=%v", du, dp, err)
+	}
+	vu, vp, ok := loaded.ACS.DeviceConnReq("001122-IGD-SN1")
+	if !ok || vu != "dev-user" || vp != devPass {
+		t.Fatalf("device ConnReq mismatch: ok=%v u=%q p=%q", ok, vu, vp)
+	}
+
+	// Old config missing auto_summon, auto_discover_tree, and ui_scale should inherit defaults.
+	legacyPath := filepath.Join(dir, "legacy.json")
+	if err := os.WriteFile(legacyPath, []byte(`{"acs":{"port":7547,"path":"/","session_timeout_sec":30,"max_body_bytes":1048576},"gui":{"theme":"dark"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	if !legacy.ACS.AutoSummon || !legacy.ACS.AutoDiscoverTree || legacy.GUI.UIScale != 1.0 {
+		t.Fatalf("legacy config failed default inheritance: autoSummon=%v autoDiscover=%v scale=%v",
+			legacy.ACS.AutoSummon, legacy.ACS.AutoDiscoverTree, legacy.GUI.UIScale)
+	}
+
+	if NormalizeUIScale(0) != 1.0 || NormalizeUIScale(0.3) != 0.7 || NormalizeUIScale(3.5) != 2.0 || NormalizeUIScale(1.15) != 1.15 {
+		t.Fatal("NormalizeUIScale clamp failed")
+	}
+}

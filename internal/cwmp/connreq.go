@@ -99,7 +99,7 @@ func TriggerConnectionRequest(ctx context.Context, opts ConnReqOptions) (*ConnRe
 		}, fmt.Errorf("CPE returned HTTP %d", resp.StatusCode)
 	}
 
-	if opts.Username == "" {
+	if opts.Username == "" && opts.Password == "" {
 		return &ConnReqResult{
 			StatusCode: resp.StatusCode,
 			AuthUsed:   "none",

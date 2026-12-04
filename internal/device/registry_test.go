@@ -60,3 +60,41 @@ func TestRegistryUpsertAndSecretRedaction(t *testing.T) {
 		t.Fatalf("unexpected second upsert: isNew=%v count=%d", isNew2, dev2.InformCount)
 	}
 }
+
+func TestRegistryWriteOnlyPasswordAndSetRawParam(t *testing.T) {
+	reg := NewRegistry()
+	now := time.Now()
+	dev, _ := reg.UpsertFromInform(InformInfo{
+		OUI:          "001122",
+		ProductClass: "Gateway",
+		SerialNumber: "PW01",
+		Now:          now,
+		Params: []ParamUpdate{
+			{Name: "Device.ManagementServer.ConnectionRequestPassword", Value: "", Type: "xsd:string"},
+			{Name: "Device.ManagementServer.PeriodicInformInterval", Value: "300", Type: "xsd:unsignedInt"},
+		},
+	})
+
+	crEntry := dev.Params["Device.ManagementServer.ConnectionRequestPassword"]
+	if crEntry.DisplayValue(false) != WriteOnlyPlaceholder || crEntry.DisplayValue(true) != WriteOnlyPlaceholder {
+		t.Fatalf("expected empty write-only placeholder in both modes, got masked=%q raw=%q", crEntry.DisplayValue(false), crEntry.DisplayValue(true))
+	}
+	if pi := dev.Params["Device.ManagementServer.PeriodicInformInterval"]; pi.Type != "xsd:unsignedInt" {
+		t.Fatalf("expected Type xsd:unsignedInt preserved, got %q", pi.Type)
+	}
+
+	// Simulate SPV storing known password, followed by empty write-only GPV readback.
+	reg.SetRawParam(dev.Key, "Device.ManagementServer.ConnectionRequestPassword", "known-lab-pass", "xsd:string")
+	reg.UpdateParams(dev.Key, []ParamUpdate{
+		{Name: "Device.ManagementServer.ConnectionRequestPassword", Value: "", Type: "xsd:string"},
+	}, now.Add(time.Second))
+
+	after, _ := reg.Get(dev.Key)
+	got := after.Params["Device.ManagementServer.ConnectionRequestPassword"]
+	if got.DisplayValue(false) != security.RedactedPlaceholder {
+		t.Fatalf("expected redacted placeholder when secret known, got %q", got.DisplayValue(false))
+	}
+	if got.DisplayValue(true) != "known-lab-pass" {
+		t.Fatalf("expected empty readback NOT to clobber known raw secret, got %q", got.DisplayValue(true))
+	}
+}

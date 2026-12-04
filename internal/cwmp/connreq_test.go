@@ -106,4 +106,26 @@ func TestTriggerConnectionRequestDigestMD5AndSHA256AndBasic(t *testing.T) {
 	if err != nil || res.StatusCode != http.StatusNoContent || res.AuthUsed != "Basic" {
 		t.Fatalf("Basic ConnReq failed: res=%+v err=%v", res, err)
 	}
+
+	// Password-only auth (empty username) should still answer HTTP 401 Basic challenge.
+	pwOnlySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != "" || p != pass {
+			w.Header().Set("WWW-Authenticate", `Basic realm="CPE"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer pwOnlySrv.Close()
+
+	resPW, err := TriggerConnectionRequest(context.Background(), ConnReqOptions{
+		URL:           pwOnlySrv.URL + "/kick",
+		Username:      "",
+		Password:      pass,
+		AllowedSubnet: netip.MustParsePrefix("127.0.0.0/8"),
+	})
+	if err != nil || resPW.StatusCode != http.StatusOK || resPW.AuthUsed != "Basic" {
+		t.Fatalf("password-only Basic ConnReq failed: res=%+v err=%v", resPW, err)
+	}
 }

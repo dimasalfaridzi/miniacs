@@ -164,6 +164,8 @@ func TestControllerSummonAndRevealSensitiveToggle(t *testing.T) {
 	cfg.ACS.Enabled = true
 	cfg.ACS.Port = acsPort
 	cfg.ACS.AutoReadManagementServer = false
+	cfg.ACS.AutoSummon = false
+	cfg.ACS.AutoDiscoverTree = false
 	cfg.Profiles[0].ACSURL = "http://summoned-acs.example.local:7547/"
 
 	logMgr := logging.NewManager(logging.Options{Level: logging.LevelDebug})
@@ -269,6 +271,8 @@ func TestControllerFullTreeGPNAndCustomSetParameterValues(t *testing.T) {
 	cfg.ACS.Enabled = true
 	cfg.ACS.Port = acsPort
 	cfg.ACS.AutoReadManagementServer = true
+	cfg.ACS.AutoSummon = false
+	cfg.ACS.AutoDiscoverTree = false
 
 	logMgr := logging.NewManager(logging.Options{Level: logging.LevelDebug})
 	defer logMgr.Close()
@@ -391,6 +395,8 @@ func TestControllerFullACSRPCs(t *testing.T) {
 	cfg.DNS.Port = dnsPort
 	cfg.ACS.Enabled = true
 	cfg.ACS.Port = acsPort
+	cfg.ACS.AutoSummon = false
+	cfg.ACS.AutoDiscoverTree = false
 
 	logMgr := logging.NewManager(logging.Options{Level: logging.LevelDebug})
 	defer logMgr.Close()
@@ -534,5 +540,88 @@ func TestControllerFullACSRPCs(t *testing.T) {
 	}
 	if _, ok := ctrl.Registry().Get(devKey); ok {
 		t.Fatal("device still in registry after DeleteDevice")
+	}
+}
+
+func TestControllerAutoDiscoverAndAutoSummon(t *testing.T) {
+	acsPort := freeTCPPort(t)
+	dnsPort := freeDualPort(t)
+
+	cfg := config.Default()
+	cfg.Network.AdapterName = config.LoopbackAdapterName
+	cfg.DHCP.Enabled = false
+	cfg.DNS.Enabled = true
+	cfg.DNS.Port = dnsPort
+	cfg.ACS.Enabled = true
+	cfg.ACS.Port = acsPort
+	cfg.ACS.AutoSummon = true
+	cfg.ACS.AutoDiscoverTree = true
+
+	logMgr := logging.NewManager(logging.Options{Level: logging.LevelDebug})
+	defer logMgr.Close()
+
+	ctrl := app.NewController(filepath.Join(t.TempDir(), "config.json"), cfg, logMgr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := ctrl.StartServices(ctx); err != nil {
+		t.Fatalf("StartServices: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = ctrl.StopServices(stopCtx)
+	}()
+
+	cpe := simulator.New(simulator.Options{
+		URL:          fmt.Sprintf("http://127.0.0.1:%d/", acsPort),
+		Model:        "tr181",
+		SerialNumber: "GENIE-01",
+	})
+	sessionDone := make(chan error, 4)
+	_, stopCR, err := cpe.StartConnReqListener(ctx, func(res *simulator.SessionResult, sErr error) {
+		sessionDone <- sErr
+	})
+	if err != nil {
+		t.Fatalf("StartConnReqListener: %v", err)
+	}
+	defer stopCR()
+
+	// Initial Inform should trigger AutoDiscoverTree (GPN + GPV on Device.) during session 1.
+	if _, err := cpe.RunSession(ctx); err != nil {
+		t.Fatalf("initial RunSession: %v", err)
+	}
+
+	devKey := "001122-SimGateway-GENIE-01"
+	dev, ok := ctrl.Registry().Get(devKey)
+	if !ok {
+		t.Fatalf("expected %s registered", devKey)
+	}
+	if _, hasHW := dev.Params["Device.DeviceInfo.HardwareVersion"]; !hasHW {
+		t.Fatalf("expected AutoDiscoverTree to populate DeviceInfo.HardwareVersion; params=%d", len(dev.Params))
+	}
+
+	// PushConnReqCreds should save creds + queue SPV + auto-summon CPE automatically.
+	ctrl.SetMode(config.ModeProvisioning)
+	if _, err := ctrl.PushConnReqCreds(devKey, "genie-cr", "genie-pass-42"); err != nil {
+		t.Fatalf("PushConnReqCreds: %v", err)
+	}
+	select {
+	case sErr := <-sessionDone:
+		if sErr != nil {
+			t.Fatalf("auto-summoned session failed: %v", sErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for auto-summoned session")
+	}
+
+	if got, _ := cpe.Param("Device.ManagementServer.ConnectionRequestUsername"); got.Value != "genie-cr" {
+		t.Fatalf("CPE ConnectionRequestUsername not updated: %+v", got)
+	}
+	if got, _ := cpe.Param("Device.ManagementServer.ConnectionRequestPassword"); got.Value != "genie-pass-42" {
+		t.Fatalf("CPE ConnectionRequestPassword not updated: %+v", got)
+	}
+	devAfter, _ := ctrl.Registry().Get(devKey)
+	if got := devAfter.Params["Device.ManagementServer.ConnectionRequestPassword"].DisplayValue(true); got != "genie-pass-42" {
+		t.Fatalf("Registry lost password raw secret after SPV: got %q", got)
 	}
 }

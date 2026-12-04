@@ -162,4 +162,25 @@ func TestBuildAndParseAddDeleteRebootResetDownload(t *testing.T) {
 	if err != nil || addResp.AddObjectResp == nil || addResp.AddObjectResp.InstanceNumber != 4 {
 		t.Fatalf("AddObjectResponse decode failed: env=%+v err=%v", addResp, err)
 	}
+
+	gpvXML := `<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:cwmp="` + ns + `">
+  <soap-env:Body>
+    <cwmp:GetParameterValuesResponse>
+      <ParameterList>
+        <ParameterValueStruct><Name>Device.ManagementServer.PeriodicInformInterval</Name><Value xsi:type="xsd:unsignedInt">300</Value></ParameterValueStruct>
+        <ParameterValueStruct><Name>Device.ManagementServer.PeriodicInformEnable</Name><Value xsi:type="xsd:boolean">1</Value></ParameterValueStruct>
+      </ParameterList>
+    </cwmp:GetParameterValuesResponse>
+  </soap-env:Body>
+</soap-env:Envelope>`
+	gpvEnv, err := ParseSOAP([]byte(gpvXML))
+	if err != nil || gpvEnv.GetParameterValuesResp == nil || len(gpvEnv.GetParameterValuesResp.ParameterList) != 2 {
+		t.Fatalf("GPV parse failed: env=%+v err=%v", gpvEnv, err)
+	}
+	if got := gpvEnv.GetParameterValuesResp.ParameterList[0]; got.Name != "Device.ManagementServer.PeriodicInformInterval" || got.Value != "300" || got.Type != "xsd:unsignedInt" {
+		t.Fatalf("unexpected typed param 0: %+v", got)
+	}
+	if got := gpvEnv.GetParameterValuesResp.ParameterList[1]; got.Type != "xsd:boolean" || got.Value != "1" {
+		t.Fatalf("unexpected typed param 1: %+v", got)
+	}
 }

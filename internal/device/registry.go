@@ -47,17 +47,25 @@ const (
 	ProvTimeout          ProvisionStatus = "Timeout"
 )
 
-// ParamEntry caches a device parameter's redacted value, in-memory raw value, and writability.
+// WriteOnlyPlaceholder indicates a TR-069 write-only sensitive parameter that returned empty on read.
+const WriteOnlyPlaceholder = "(empty / write-only)"
+
+// ParamEntry caches a device parameter's redacted value, in-memory raw value, type, and writability.
 type ParamEntry struct {
 	Value    string
 	RawValue string
+	Type     string
 	Writable *bool
 	Updated  time.Time
 }
 
 // DisplayValue returns RawValue when reveal is true, otherwise the redacted Value.
+// Write-only sensitive parameters that returned empty retain the write-only indicator.
 func (e ParamEntry) DisplayValue(reveal bool) string {
 	if reveal {
+		if e.RawValue == "" && e.Value == WriteOnlyPlaceholder {
+			return WriteOnlyPlaceholder
+		}
 		return e.RawValue
 	}
 	return e.Value
@@ -106,6 +114,7 @@ type InformInfo struct {
 type ParamUpdate struct {
 	Name  string
 	Value string
+	Type  string
 }
 
 // ParamMeta represents writability metadata learned from GetParameterNamesResponse.
@@ -248,6 +257,42 @@ func (r *Registry) UpdateWritable(key string, metas []ParamMeta, now time.Time) 
 	d.LastSeen = now
 }
 
+// SetRawParam stores a parameter value written directly by MiniACS (such as SetParameterValues),
+// retaining the raw value in memory while redacting sensitive display values.
+func (r *Registry) SetRawParam(key, name, value, typ string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.devices[key]
+	if !ok {
+		return
+	}
+	detectModelFromName(d, name)
+	entry := d.Params[name]
+	if security.IsSensitiveKey(name) {
+		if value != "" {
+			security.RegisterSecret(value)
+			entry.RawValue = value
+			entry.Value = security.RedactedPlaceholder
+		} else {
+			entry.RawValue = ""
+			entry.Value = WriteOnlyPlaceholder
+		}
+	} else {
+		entry.Value = security.RedactString(value)
+		entry.RawValue = value
+	}
+	if strings.TrimSpace(typ) != "" {
+		entry.Type = strings.TrimSpace(typ)
+	}
+	entry.Updated = now
+	d.Params[name] = entry
+}
+
 // SetProvisionStatus updates the device's provisioning status and note.
 func (r *Registry) SetProvisionStatus(key string, status ProvisionStatus, note string) {
 	r.mu.Lock()
@@ -335,17 +380,31 @@ func (r *Registry) ingestParamsLocked(d *Device, params []ParamUpdate, now time.
 		}
 		detectModelFromName(d, name)
 
+		entry := d.Params[name]
 		val := p.Value
 		rawVal := p.Value
 		if security.IsSensitiveKey(name) {
-			val = security.RedactedPlaceholder
+			if p.Value == "" {
+				if entry.RawValue != "" {
+					// Preserve previously known in-memory secret when a TR-069 write-only read returns "".
+					rawVal = entry.RawValue
+					val = security.RedactedPlaceholder
+				} else {
+					rawVal = ""
+					val = WriteOnlyPlaceholder
+				}
+			} else {
+				val = security.RedactedPlaceholder
+			}
 		} else {
 			val = security.RedactString(val)
 		}
 
-		entry := d.Params[name]
 		entry.Value = val
 		entry.RawValue = rawVal
+		if strings.TrimSpace(p.Type) != "" {
+			entry.Type = strings.TrimSpace(p.Type)
+		}
 		entry.Updated = now
 		d.Params[name] = entry
 

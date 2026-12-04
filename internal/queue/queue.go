@@ -270,6 +270,40 @@ func (q *Queue) Cancel(id string, now time.Time) error {
 	return nil
 }
 
+// Retry enqueues a fresh Pending copy of a failed, expired, or cancelled task.
+func (q *Queue) Retry(id string, now, expiresAt time.Time) (Task, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if expiresAt.IsZero() {
+		expiresAt = now.Add(60 * time.Minute)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	orig, ok := q.byID[id]
+	if !ok {
+		return Task{}, ErrTaskNotFound
+	}
+	if orig.Status != StatusFailed && orig.Status != StatusExpired && orig.Status != StatusCancelled {
+		return Task{}, fmt.Errorf("task %s in state %s cannot be retried", id, orig.Status)
+	}
+	cp := cloneTask(orig)
+	cp.ID = newTaskID()
+	cp.CreatedAt = now
+	cp.UpdatedAt = now
+	cp.ExpiresAt = expiresAt
+	cp.Status = StatusPending
+	cp.Retries = 0
+	cp.Result = ""
+	cp.DestinationVerified = false
+	cp.DedupKey = ComputeDedupKey(cp.DeviceKey, cp.Kind, fmt.Sprintf("retry|%s|%d", orig.ID, now.UnixNano()))
+	cp.History = []string{fmt.Sprintf("%s retried from %s", now.Format("15:04:05"), orig.ID)}
+
+	q.tasks = append(q.tasks, &cp)
+	q.byID[cp.ID] = &cp
+	return cloneTask(&cp), nil
+}
+
 // CancelDevice cancels all Pending tasks for a specific device (used when removing a device).
 func (q *Queue) CancelDevice(deviceKey string, now time.Time) int {
 	if now.IsZero() {

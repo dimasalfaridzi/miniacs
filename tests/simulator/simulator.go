@@ -111,10 +111,8 @@ func New(opts Options) *CPE {
 	p[root+"ManagementServer.PeriodicInformEnable"] = ParamEntry{Value: "1", Writable: true}
 	p[root+"ManagementServer.PeriodicInformInterval"] = ParamEntry{Value: "300", Writable: true}
 	p[root+"ManagementServer.ConnectionRequestURL"] = ParamEntry{Value: "http://192.168.77.100:7547/cr", Writable: false}
-	if opts.ConnReqUser != "" {
-		p[root+"ManagementServer.ConnectionRequestUsername"] = ParamEntry{Value: opts.ConnReqUser, Writable: true}
-		p[root+"ManagementServer.ConnectionRequestPassword"] = ParamEntry{Value: opts.ConnReqPass, Writable: true}
-	}
+	p[root+"ManagementServer.ConnectionRequestUsername"] = ParamEntry{Value: opts.ConnReqUser, Writable: true}
+	p[root+"ManagementServer.ConnectionRequestPassword"] = ParamEntry{Value: opts.ConnReqPass, Writable: true}
 	p[root+"ManagementServer.ParameterKey"] = ParamEntry{Value: "", Writable: false}
 	if !strings.EqualFold(opts.Model, "tr098") {
 		p[root+"Cellular.Interface.1.X_NRCellLocked."] = ParamEntry{Value: "", Writable: true}

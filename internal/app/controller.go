@@ -42,6 +42,8 @@ type DashboardSnapshot struct {
 	History         []provision.HistoryEntry
 	Inspector       []cwmp.InspectorEntry
 	PendingRecovery *network.RecoveryState
+	Notice          string
+	NoticeTime      time.Time
 }
 
 // Controller orchestrates MiniACS configuration, isolated network services, CWMP sessions,
@@ -52,6 +54,9 @@ type Controller struct {
 	cfg             config.Config
 	mode            config.OperatingMode
 	revealSensitive bool
+	notice          string
+	noticeTime      time.Time
+	lastSummon      map[string]time.Time
 	logMgr          *logging.Manager
 	appLog          *logging.Logger
 	netLog          *logging.Logger
@@ -81,8 +86,9 @@ type Controller struct {
 func NewController(cfgPath string, cfg config.Config, logMgr *logging.Manager) *Controller {
 	c := &Controller{
 		cfgPath:      cfgPath,
-		cfg:          cfg,
+		cfg:          cfg.Clone(),
 		mode:         config.ModeMonitor,
+		lastSummon:   make(map[string]time.Time),
 		logMgr:       logMgr,
 		appLog:       logMgr.For(logging.ModAPP),
 		netLog:       logMgr.For(logging.ModNETWORK),
@@ -129,7 +135,19 @@ func NewController(cfgPath string, cfg config.Config, logMgr *logging.Manager) *
 func (c *Controller) Config() config.Config {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.cfg
+	return c.cfg.Clone()
+}
+
+// Notify records a human-readable status message and timestamp for the GUI status bar.
+func (c *Controller) Notify(msg string) {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	c.mu.Lock()
+	c.notice = msg
+	c.noticeTime = time.Now()
+	c.mu.Unlock()
 }
 
 // ConfigPath returns the JSON config file path.
@@ -189,8 +207,97 @@ func (c *Controller) SetRevealSensitive(reveal bool) {
 	}
 }
 
+// ResolveConnReqCreds selects Connection Request credentials according to priority:
+// explicit input -> saved per-device -> cached CPE parameters -> default lab credentials -> none.
+func (c *Controller) ResolveConnReqCreds(deviceKey, user, pass string) (u, p, source string) {
+	u = strings.TrimSpace(user)
+	if u != "" || pass != "" {
+		return u, pass, "manual"
+	}
+	cfg := c.Config()
+	if su, sp, ok := cfg.ACS.DeviceConnReq(deviceKey); ok && (su != "" || sp != "") {
+		return su, sp, "saved-device"
+	}
+	if dev, ok := c.registry.Get(deviceKey); ok {
+		cu, cp := dev.ConnectionRequestCreds()
+		if cu != "" || cp != "" {
+			return cu, cp, "cpe-cached"
+		}
+	}
+	if du, dp, err := cfg.ACS.DefaultConnReq(); err == nil && (du != "" || dp != "") {
+		return du, dp, "default-lab"
+	}
+	return "", "", "none"
+}
+
+// SaveDeviceConnReqCreds persists per-device Connection Request credentials using DPAPI.
+// Allowed in Monitor mode so operators can store known CPE credentials for read-only Summon.
+func (c *Controller) SaveDeviceConnReqCreds(deviceKey, user, pass string) error {
+	if _, ok := c.registry.Get(deviceKey); !ok {
+		return fmt.Errorf("device %q not found", deviceKey)
+	}
+	cfg := c.Config()
+	if err := cfg.ACS.SetDeviceConnReq(deviceKey, user, pass); err != nil {
+		return err
+	}
+	if err := c.SaveConfig(cfg); err != nil {
+		return err
+	}
+	c.Notify(fmt.Sprintf("Saved Connection Request credentials for %s", deviceKey))
+	return nil
+}
+
+// PushConnReqCreds queues a SetParameterValues RPC setting ConnectionRequestUsername and
+// ConnectionRequestPassword on the CPE, persists those credentials locally via DPAPI, and auto-summons.
+func (c *Controller) PushConnReqCreds(deviceKey, user, pass string) (queue.Task, error) {
+	if c.Mode() != config.ModeProvisioning {
+		return queue.Task{}, errors.New("pushing Connection Request credentials is blocked in Monitor mode; switch to Provisioning mode first")
+	}
+	dev, ok := c.registry.Get(deviceKey)
+	if !ok {
+		return queue.Task{}, fmt.Errorf("device %q not found", deviceKey)
+	}
+	root := dev.DataModel.RootPrefix()
+	if root == "" {
+		root = "Device."
+	}
+	user = strings.TrimSpace(user)
+	if pass != "" {
+		security.RegisterSecret(pass)
+	}
+	params := []queue.SetParamItem{
+		{Name: root + "ManagementServer.ConnectionRequestUsername", Value: user, Type: "xsd:string"},
+		{Name: root + "ManagementServer.ConnectionRequestPassword", Value: pass, Type: "xsd:string"},
+	}
+
+	cfg := c.Config()
+	now := time.Now()
+	t, err := c.queue.Enqueue(queue.Task{
+		DeviceKey:  deviceKey,
+		Kind:       queue.KindSetParameterValues,
+		ReadOnly:   false,
+		Approved:   true,
+		SetParams:  params,
+		MaxRetries: cfg.Queue.MaxRetries,
+		ExpiresAt:  now.Add(expDuration(cfg.Queue.ExpirationMinutes)),
+		DedupKey:   queue.ComputeDedupKey(deviceKey, queue.KindSetParameterValues, fmt.Sprintf("connreq|%d", now.UnixNano())),
+	}, now)
+	if err != nil {
+		return queue.Task{}, err
+	}
+	if err := cfg.ACS.SetDeviceConnReq(deviceKey, user, pass); err != nil {
+		return t, err
+	}
+	if err := c.SaveConfig(cfg); err != nil {
+		return t, err
+	}
+	c.queueLog.Info("ConnectionRequest credentials SPV queued and saved locally", "task", t.ID, "device", deviceKey)
+	c.autoSummon(deviceKey, "ConnectionRequest credentials")
+	return t, nil
+}
+
 // TriggerConnectionRequest sends an isolated HTTP Connection Request ("Summon") to deviceKey's
-// ConnectionRequestURL. Empty username/password fall back to cached device credentials if present.
+// ConnectionRequestURL. Empty username/password resolve from saved, cached, or default credentials.
 func (c *Controller) TriggerConnectionRequest(ctx context.Context, deviceKey, username, password string) (*cwmp.ConnReqResult, error) {
 	dev, ok := c.registry.Get(deviceKey)
 	if !ok {
@@ -200,9 +307,7 @@ func (c *Controller) TriggerConnectionRequest(ctx context.Context, deviceKey, us
 		return nil, fmt.Errorf("device %s has not reported a ConnectionRequestURL", deviceKey)
 	}
 
-	if username == "" && password == "" {
-		username, password = dev.ConnectionRequestCreds()
-	}
+	resolvedUser, resolvedPass, source := c.ResolveConnReqCreds(deviceKey, username, password)
 
 	cfg := c.Config()
 	var allowed netip.Prefix
@@ -222,17 +327,51 @@ func (c *Controller) TriggerConnectionRequest(ctx context.Context, deviceKey, us
 
 	res, err := cwmp.TriggerConnectionRequest(ctx, cwmp.ConnReqOptions{
 		URL:           dev.ConnectionRequestURL,
-		Username:      username,
-		Password:      password,
+		Username:      resolvedUser,
+		Password:      resolvedPass,
 		AllowedSubnet: allowed,
 		Timeout:       5 * time.Second,
 	})
 	if err != nil {
-		c.cwmpLog.Warn("Connection Request failed", "device", deviceKey, "url", dev.ConnectionRequestURL, "error", err)
+		c.cwmpLog.Warn("Connection Request failed", "device", deviceKey, "url", dev.ConnectionRequestURL, "cred_source", source, "error", err)
 		return res, err
 	}
-	c.cwmpLog.Info("Connection Request triggered", "device", deviceKey, "url", dev.ConnectionRequestURL, "status", res.StatusCode, "auth", res.AuthUsed)
+	c.cwmpLog.Info("Connection Request triggered", "device", deviceKey, "url", dev.ConnectionRequestURL, "cred_source", source, "status", res.StatusCode, "auth", res.AuthUsed)
 	return res, nil
+}
+
+func (c *Controller) autoSummon(deviceKey, what string) {
+	cfg := c.Config()
+	if !cfg.ACS.AutoSummon {
+		c.Notify(fmt.Sprintf("Queued %s for %s", what, deviceKey))
+		return
+	}
+	dev, ok := c.registry.Get(deviceKey)
+	if !ok || strings.TrimSpace(dev.ConnectionRequestURL) == "" {
+		c.Notify(fmt.Sprintf("Queued %s for %s (no ConnectionRequestURL; runs on next Inform)", what, deviceKey))
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	if prev, ok := c.lastSummon[deviceKey]; ok && now.Sub(prev) < 3*time.Second {
+		c.mu.Unlock()
+		c.Notify(fmt.Sprintf("Queued %s for %s", what, deviceKey))
+		return
+	}
+	c.lastSummon[deviceKey] = now
+	c.mu.Unlock()
+
+	c.Notify(fmt.Sprintf("Queued %s for %s — summoning CPE...", what, deviceKey))
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		res, err := c.TriggerConnectionRequest(ctx, deviceKey, "", "")
+		if err != nil {
+			c.Notify(fmt.Sprintf("Summon failed for %s (%v) — %s will run on next Inform", deviceKey, err, what))
+			return
+		}
+		c.Notify(fmt.Sprintf("Summoned %s for %s: HTTP %d (%s)", deviceKey, what, res.StatusCode, res.AuthUsed))
+	}()
 }
 
 // RefreshAdapters re-enumerates Windows network adapters plus the synthetic loopback option.
@@ -251,6 +390,7 @@ func (c *Controller) RefreshAdapters() error {
 
 // SaveConfig validates, persists atomically, and updates live logging/DNS settings.
 func (c *Controller) SaveConfig(cfg config.Config) error {
+	cfg.GUI.UIScale = config.NormalizeUIScale(cfg.GUI.UIScale)
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -260,7 +400,7 @@ func (c *Controller) SaveConfig(cfg config.Config) error {
 		}
 	}
 	c.mu.Lock()
-	c.cfg = cfg
+	c.cfg = cfg.Clone()
 	dnsSvc := c.dnsSvc
 	c.mu.Unlock()
 
@@ -530,6 +670,83 @@ func (c *Controller) QueueReadOnly(deviceKey string, kind queue.TaskKind, path s
 		return err
 	}
 	c.queueLog.Info("Read-only task queued", "task", res.ID, "device", deviceKey, "kind", string(kind), "path", path)
+	c.autoSummon(deviceKey, string(kind))
+	return nil
+}
+
+// RefreshPath queues read-only discovery/refresh RPCs for an object subtree (GPN+GPV) or leaf parameter (GPV)
+// and auto-summons the CPE once.
+func (c *Controller) RefreshPath(deviceKey, path string) error {
+	dev, ok := c.registry.Get(deviceKey)
+	if !ok {
+		return fmt.Errorf("device %q not found", deviceKey)
+	}
+	path = strings.TrimSpace(path)
+	if path == "" {
+		path = dev.DataModel.RootPrefix()
+	}
+	cfg := c.Config()
+	now := time.Now()
+	exp := now.Add(expDuration(cfg.Queue.ExpirationMinutes))
+
+	if path == "" {
+		_, err := c.queue.Enqueue(queue.Task{
+			DeviceKey:  deviceKey,
+			Kind:       queue.KindGetParameterNames,
+			ReadOnly:   true,
+			ParamPath:  "",
+			NextLevel:  true,
+			MaxRetries: cfg.Queue.MaxRetries,
+			ExpiresAt:  exp,
+		}, now)
+		if err != nil && !errors.Is(err, queue.ErrDuplicate) {
+			return err
+		}
+		c.autoSummon(deviceKey, "refresh root")
+		return nil
+	}
+
+	if strings.HasSuffix(path, ".") {
+		_, errGPN := c.queue.Enqueue(queue.Task{
+			DeviceKey:  deviceKey,
+			Kind:       queue.KindGetParameterNames,
+			ReadOnly:   true,
+			ParamPath:  path,
+			NextLevel:  false,
+			MaxRetries: cfg.Queue.MaxRetries,
+			ExpiresAt:  exp,
+		}, now)
+		if errGPN != nil && !errors.Is(errGPN, queue.ErrDuplicate) {
+			return errGPN
+		}
+		_, errGPV := c.queue.Enqueue(queue.Task{
+			DeviceKey:  deviceKey,
+			Kind:       queue.KindGetParameterValues,
+			ReadOnly:   true,
+			ParamPath:  path,
+			ParamNames: []string{path},
+			MaxRetries: cfg.Queue.MaxRetries,
+			ExpiresAt:  exp,
+		}, now)
+		if errGPV != nil && !errors.Is(errGPV, queue.ErrDuplicate) {
+			return errGPV
+		}
+	} else {
+		_, errGPV := c.queue.Enqueue(queue.Task{
+			DeviceKey:  deviceKey,
+			Kind:       queue.KindGetParameterValues,
+			ReadOnly:   true,
+			ParamPath:  path,
+			ParamNames: []string{path},
+			MaxRetries: cfg.Queue.MaxRetries,
+			ExpiresAt:  exp,
+		}, now)
+		if errGPV != nil && !errors.Is(errGPV, queue.ErrDuplicate) {
+			return errGPV
+		}
+	}
+	c.queueLog.Info("Refresh path queued", "device", deviceKey, "path", path)
+	c.autoSummon(deviceKey, "refresh "+path)
 	return nil
 }
 
@@ -575,6 +792,7 @@ func (c *Controller) QueueSetParameterValues(deviceKey string, params []queue.Se
 		return queue.Task{}, err
 	}
 	c.queueLog.Info("Custom SetParameterValues queued", "task", t.ID, "device", deviceKey, "params", strings.Join(names, ","))
+	c.autoSummon(deviceKey, "SetParameterValues")
 	return t, nil
 }
 
@@ -606,6 +824,7 @@ func (c *Controller) QueueAddObject(deviceKey, objectPath string) (queue.Task, e
 		return queue.Task{}, err
 	}
 	c.queueLog.Info("AddObject queued", "task", t.ID, "device", deviceKey, "object", objectPath)
+	c.autoSummon(deviceKey, "AddObject")
 	return t, nil
 }
 
@@ -637,6 +856,7 @@ func (c *Controller) QueueDeleteObject(deviceKey, objectPath string) (queue.Task
 		return queue.Task{}, err
 	}
 	c.queueLog.Info("DeleteObject queued", "task", t.ID, "device", deviceKey, "object", objectPath)
+	c.autoSummon(deviceKey, "DeleteObject")
 	return t, nil
 }
 
@@ -663,6 +883,7 @@ func (c *Controller) QueueReboot(deviceKey string) (queue.Task, error) {
 		return queue.Task{}, err
 	}
 	c.queueLog.Info("Reboot queued", "task", t.ID, "device", deviceKey)
+	c.autoSummon(deviceKey, "Reboot")
 	return t, nil
 }
 
@@ -689,6 +910,7 @@ func (c *Controller) QueueFactoryReset(deviceKey string) (queue.Task, error) {
 		return queue.Task{}, err
 	}
 	c.queueLog.Info("FactoryReset queued", "task", t.ID, "device", deviceKey)
+	c.autoSummon(deviceKey, "FactoryReset")
 	return t, nil
 }
 
@@ -742,6 +964,7 @@ func (c *Controller) QueueDownload(deviceKey, fileType, localFilePath, targetFil
 		return queue.Task{}, err
 	}
 	c.queueLog.Info("Download queued", "task", t.ID, "device", deviceKey, "file", sf.Filename, "bytes", sf.Size)
+	c.autoSummon(deviceKey, "Download")
 	return t, nil
 }
 
@@ -798,7 +1021,33 @@ func (c *Controller) ApproveProvision(deviceKey, profileID string) error {
 
 	c.registry.SetProvisionStatus(deviceKey, device.ProvPending, fmt.Sprintf("Approved profile %q queued (%s)", prof.Name, t.ID))
 	c.queueLog.Info("Approved task pending", "task", t.ID, "device", deviceKey, "profile", prof.Name)
+	c.autoSummon(deviceKey, "provision "+prof.Name)
 	return nil
+}
+
+// RetryTask re-enqueues a failed, expired, or cancelled task with reset retries and fresh expiry.
+func (c *Controller) RetryTask(id string) (queue.Task, error) {
+	cfg := c.Config()
+	now := time.Now()
+	tk, err := c.queue.Retry(id, now, now.Add(expDuration(cfg.Queue.ExpirationMinutes)))
+	if err != nil {
+		return queue.Task{}, err
+	}
+	c.queueLog.Info("Task retried", "orig", id, "task", tk.ID, "device", tk.DeviceKey, "kind", string(tk.Kind))
+	c.autoSummon(tk.DeviceKey, "retry "+string(tk.Kind))
+	return tk, nil
+}
+
+// DeviceTasks returns all tasks belonging to deviceKey sorted newest first.
+func (c *Controller) DeviceTasks(deviceKey string) []queue.Task {
+	all := c.queue.List()
+	var out []queue.Task
+	for _, tk := range all {
+		if tk.DeviceKey == deviceKey {
+			out = append(out, tk)
+		}
+	}
+	return out
 }
 
 // CancelTask cancels a pending task by ID.
@@ -806,6 +1055,7 @@ func (c *Controller) CancelTask(id string) error {
 	err := c.queue.Cancel(id, time.Now())
 	if err == nil {
 		c.queueLog.Info("Task cancelled", "task", id)
+		c.Notify("Cancelled pending task " + id)
 	}
 	return err
 }
@@ -827,9 +1077,11 @@ func (c *Controller) RestoreNetwork() error {
 // Snapshot returns a point-in-time read-only view for GUI rendering.
 func (c *Controller) Snapshot() DashboardSnapshot {
 	c.mu.RLock()
-	cfg := c.cfg
+	cfg := c.cfg.Clone()
 	mode := c.mode
 	reveal := c.revealSensitive
+	notice := c.notice
+	noticeTime := c.noticeTime
 	adapters := append([]network.Adapter(nil), c.adapters...)
 	dhcpSvc := c.dhcpSvc
 	dnsSvc := c.dnsSvc
@@ -874,6 +1126,8 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 		History:         c.history.List(),
 		Inspector:       c.inspector.List(),
 		PendingRecovery: rec,
+		Notice:          notice,
+		NoticeTime:      noticeTime,
 	}
 }
 

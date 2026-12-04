@@ -2,26 +2,66 @@ package gui
 
 import (
 	"image/color"
+	"sync"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/theme"
+
+	"miniacs/internal/config"
 )
 
-// compactTheme provides a dense, networking-utility look with configurable light/dark/system mode.
-type compactTheme struct {
-	base fyne.Theme
-	mode string // "system", "light", "dark"
+var (
+	uiScaleMu sync.RWMutex
+	uiScale   float32 = 1.0
+)
+
+func setUIScale(s float32) {
+	norm := float32(config.NormalizeUIScale(float64(s)))
+	uiScaleMu.Lock()
+	uiScale = norm
+	uiScaleMu.Unlock()
 }
 
-func newCompactTheme(mode string) *compactTheme {
+func currentUIScale() float32 {
+	uiScaleMu.RLock()
+	s := uiScale
+	uiScaleMu.RUnlock()
+	if s <= 0 {
+		return 1.0
+	}
+	return s
+}
+
+func sc(v float32) float32 {
+	return v * currentUIScale()
+}
+
+// compactTheme provides a dense, networking-utility look with configurable light/dark/system mode
+// and a user-configurable UI scale multiplier for low-resolution and HiDPI displays.
+type compactTheme struct {
+	base  fyne.Theme
+	mode  string // "system", "light", "dark"
+	scale float32
+}
+
+func newCompactTheme(mode string, scale float32) *compactTheme {
+	norm := float32(config.NormalizeUIScale(float64(scale)))
+	setUIScale(norm)
 	return &compactTheme{
-		base: theme.DefaultTheme(),
-		mode: mode,
+		base:  theme.DefaultTheme(),
+		mode:  mode,
+		scale: norm,
 	}
 }
 
 func (t *compactTheme) setMode(mode string) {
 	t.mode = mode
+}
+
+func (t *compactTheme) setScale(scale float32) {
+	norm := float32(config.NormalizeUIScale(float64(scale)))
+	t.scale = norm
+	setUIScale(norm)
 }
 
 func (t *compactTheme) effectiveVariant(v fyne.ThemeVariant) fyne.ThemeVariant {
@@ -48,22 +88,28 @@ func (t *compactTheme) Icon(name fyne.ThemeIconName) fyne.Resource {
 }
 
 func (t *compactTheme) Size(name fyne.ThemeSizeName) float32 {
+	scale := t.scale
+	if scale <= 0 {
+		scale = 1.0
+	}
+	var base float32
 	switch name {
 	case theme.SizeNameText:
-		return 12.5
+		base = 12.5
 	case theme.SizeNameCaptionText:
-		return 11
+		base = 11
 	case theme.SizeNameHeadingText:
-		return 18
+		base = 18
 	case theme.SizeNameSubHeadingText:
-		return 14.5
+		base = 14.5
 	case theme.SizeNamePadding:
-		return 3.5
+		base = 3.5
 	case theme.SizeNameInnerPadding:
-		return 5
+		base = 5
 	case theme.SizeNameLineSpacing:
-		return 2.5
+		base = 2.5
 	default:
-		return t.base.Size(name)
+		base = t.base.Size(name)
 	}
+	return base * scale
 }

@@ -50,7 +50,7 @@ func newNetworkTab(w fyne.Window, ctrl *app.Controller) *networkTab {
 	t.ipEntry.SetText(cfg.Network.LocalIP)
 	t.maskEntry.SetText(cfg.Network.SubnetMask)
 
-	t.chkConfigNIC = widget.NewCheck("Configure static IPv4 on adapter when services start (requires Admin)", func(checked bool) {
+	t.chkConfigNIC = widget.NewCheck("Configure static IPv4 on start (Admin)", func(checked bool) {
 		if t.suppressChecks {
 			return
 		}
@@ -68,7 +68,7 @@ func newNetworkTab(w fyne.Window, ctrl *app.Controller) *networkTab {
 	})
 	t.chkConfigNIC.SetChecked(cfg.Network.ConfigureAdapter)
 
-	t.chkFirewall = widget.NewCheck("Create temporary Windows Firewall rules for isolated subnet (requires Admin)", func(checked bool) {
+	t.chkFirewall = widget.NewCheck("Create temporary Windows Firewall rules (Admin)", func(checked bool) {
 		if t.suppressChecks {
 			return
 		}
@@ -136,7 +136,7 @@ func newNetworkTab(w fyne.Window, ctrl *app.Controller) *networkTab {
 			dialog.ShowError(err, w)
 			return
 		}
-		dialog.ShowInformation("Saved", "Network provisioning configuration saved.", w)
+		ctrl.Notify("Network provisioning configuration saved.")
 	})
 	btnSelectApply.Importance = widget.HighImportance
 
@@ -155,7 +155,7 @@ func newNetworkTab(w fyne.Window, ctrl *app.Controller) *networkTab {
 				if ok {
 					runAsync(w, ctrl.RestoreNetwork, func(err error) {
 						if err == nil {
-							dialog.ShowInformation("Restored", "Original network configuration restored.", w)
+							ctrl.Notify("Original network configuration restored.")
 						}
 					})
 				}
@@ -173,13 +173,15 @@ func newNetworkTab(w fyne.Window, ctrl *app.Controller) *networkTab {
 		}),
 		t.chkConfigNIC,
 		t.chkFirewall,
-		container.NewHBox(btnRefresh, btnSelectApply, t.btnElevate, t.btnRestore),
+		toolbar(btnRefresh, btnSelectApply, t.btnElevate, t.btnRestore),
 	)
 
 	detailCard := wrapCard("Selected Adapter Details", t.detailText)
-	bottom := container.NewVBox(detailCard, form)
+	bottom := container.NewVScroll(container.NewVBox(detailCard, form))
 
-	t.root = container.NewBorder(nil, bottom, nil, nil, wrapCard("Available Network Adapters", t.adapterTable))
+	split := container.NewVSplit(wrapCard("Available Network Adapters", t.adapterTable), bottom)
+	split.Offset = 0.44
+	t.root = split
 	return t
 }
 

@@ -44,10 +44,10 @@ func newDHCPTab(w fyne.Window, ctrl *app.Controller) *dhcpTab {
 		poolEnd:      widget.NewEntry(),
 		leaseSec:     widget.NewEntry(),
 		domain:       widget.NewEntry(),
-		chkRouter:    widget.NewCheck("Advertise MiniACS IP as default router (Option 3)", nil),
-		chkOpt43:     widget.NewCheck("Advertise TR-069 ACS URL via Option 43 (when Option 60 matches dslforum.org)", nil),
+		chkRouter:    widget.NewCheck("Advertise MiniACS IP as default router (Opt 3)", nil),
+		chkOpt43:     widget.NewCheck("Advertise ACS URL via Option 43 (Opt 60 match)", nil),
 		chkOpt43All:  widget.NewCheck("Always send Option 43 regardless of Option 60", nil),
-		chkDirBcast:  widget.NewCheck("Use subnet directed broadcast instead of 255.255.255.255", nil),
+		chkDirBcast:  widget.NewCheck("Use subnet directed broadcast (instead of 255.255.255.255)", nil),
 		dhcpLogEntry: widget.NewMultiLineEntry(),
 	}
 	t.dhcpLogEntry.Disable()
@@ -82,7 +82,7 @@ func newDHCPTab(w fyne.Window, ctrl *app.Controller) *dhcpTab {
 			dialog.ShowError(err, w)
 			return
 		}
-		dialog.ShowInformation("Saved", "DHCP settings saved.", w)
+		ctrl.Notify("DHCP settings saved.")
 	})
 	btnSave.Importance = widget.HighImportance
 
@@ -111,7 +111,7 @@ func newDHCPTab(w fyne.Window, ctrl *app.Controller) *dhcpTab {
 		t.chkOpt43,
 		t.chkOpt43All,
 		t.chkDirBcast,
-		container.NewHBox(btnSave),
+		toolbar(btnSave),
 	)
 
 	split := container.NewVSplit(
@@ -120,7 +120,9 @@ func newDHCPTab(w fyne.Window, ctrl *app.Controller) *dhcpTab {
 	)
 	split.Offset = 0.65
 
-	t.root = container.NewBorder(wrapCard("DHCP Configuration", cfgBox), nil, nil, nil, split)
+	mainSplit := container.NewVSplit(wrapCard("DHCP Configuration", container.NewVScroll(cfgBox)), split)
+	mainSplit.Offset = 0.42
+	t.root = mainSplit
 	return t
 }
 
@@ -162,8 +164,8 @@ func newDNSTab(w fyne.Window, ctrl *app.Controller) *dnsTab {
 		portEntry:  widget.NewEntry(),
 		acsHost:    widget.NewEntry(),
 		ttlEntry:   widget.NewEntry(),
-		chkDiag:    widget.NewCheck("Diagnostic mode (log all DNS queries to DNS log module)", nil),
-		chkRefuse:  widget.NewCheck("Return REFUSED instead of NXDOMAIN for unknown hostnames", nil),
+		chkDiag:    widget.NewCheck("Log all DNS queries (diagnostic mode)", nil),
+		chkRefuse:  widget.NewCheck("Return REFUSED instead of NXDOMAIN for unknown hosts", nil),
 		records:    append([]config.DNSRecord(nil), cfg.DNS.Records...),
 		recSel:     -1,
 	}
@@ -197,7 +199,7 @@ func newDNSTab(w fyne.Window, ctrl *app.Controller) *dnsTab {
 			dialog.ShowError(err, w)
 			return
 		}
-		dialog.ShowInformation("Saved", "DNS configuration saved.", w)
+		ctrl.Notify("DNS configuration saved.")
 	}
 
 	btnSave := widget.NewButton("Save DNS Settings", saveCfg)
@@ -262,19 +264,22 @@ func newDNSTab(w fyne.Window, ctrl *app.Controller) *dnsTab {
 		}),
 		t.chkDiag,
 		t.chkRefuse,
-		container.NewHBox(btnSave),
+		toolbar(btnSave),
 	)
 
-	recControls := container.NewGridWithColumns(5, newHost, newIP, newTTL, btnAddRec, btnDelRec)
+	recInputs := container.NewGridWithColumns(3, newHost, newIP, newTTL)
+	recControls := container.NewVBox(recInputs, toolbar(btnAddRec, btnDelRec))
 	recPanel := container.NewBorder(recControls, nil, nil, nil, t.recTable)
 
 	split := container.NewVSplit(
 		wrapCard("Custom Local A Records", recPanel),
 		wrapCard("DNS Query Log", t.queryTable),
 	)
-	split.Offset = 0.4
+	split.Offset = 0.42
 
-	t.root = container.NewBorder(wrapCard("DNS Configuration", topBox), nil, nil, nil, split)
+	mainSplit := container.NewVSplit(wrapCard("DNS Configuration", container.NewVScroll(topBox)), split)
+	mainSplit.Offset = 0.40
+	t.root = mainSplit
 	return t
 }
 

@@ -44,7 +44,7 @@ func newInspectorTab(a fyne.App, w fyne.Window, ctrl *app.Controller) *inspector
 			if ctrl.RevealSensitive() {
 				kind = "Raw (unredacted)"
 			}
-			dialog.ShowInformation("Copied", kind+" SOAP/XML copied to clipboard.", w)
+			ctrl.Notify(kind + " SOAP/XML copied to clipboard.")
 		}
 	})
 
@@ -90,7 +90,7 @@ func newInspectorTab(a fyne.App, w fyne.Window, ctrl *app.Controller) *inspector
 	})
 
 	detailCard := container.NewBorder(
-		container.NewHBox(makeSectionHeader("SOAP / XML Payload"), widget.NewSeparator(), t.chkReveal, t.btnCopy, btnClear),
+		toolbar(makeSectionHeader("SOAP / XML Payload"), t.chkReveal, t.btnCopy, btnClear),
 		nil, nil, nil,
 		t.xmlView,
 	)
@@ -228,10 +228,8 @@ func newLogsTab(w fyne.Window, ctrl *app.Controller) *logsTab {
 		},
 	)
 
-	controls := container.NewBorder(
-		nil, nil,
-		container.NewHBox(widget.NewLabel("Level:"), t.levelSel, widget.NewLabel("Module:"), t.moduleSel),
-		container.NewHBox(t.btnPause, btnClear, btnExport),
+	controls := container.NewVBox(
+		toolbar(widget.NewLabel("Level:"), t.levelSel, widget.NewLabel("Module:"), t.moduleSel, t.btnPause, btnClear, btnExport),
 		t.search,
 	)
 

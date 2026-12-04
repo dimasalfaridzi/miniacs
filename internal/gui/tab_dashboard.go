@@ -82,7 +82,7 @@ func newDashboardTab(w fyne.Window, ctrl *app.Controller) *dashboardTab {
 		}
 	})
 
-	controls := container.NewHBox(t.btnStart, t.btnStop, widget.NewSeparator(), t.btnMode)
+	controls := toolbar(t.btnStart, t.btnStop, t.btnMode)
 
 	statusCard := wrapCard("Interface & Services", kvGrid([][2]fyne.CanvasObject{
 		{widget.NewLabel("Provisioning Interface:"), t.lblInterface},
@@ -100,14 +100,13 @@ func newDashboardTab(w fyne.Window, ctrl *app.Controller) *dashboardTab {
 		{widget.NewLabel("Pending Provisioning Tasks:"), t.lblTasks},
 	}))
 
-	topGrid := container.NewGridWithColumns(2, statusCard, countersCard)
+	topGrid := responsiveTwoCol(statusCard, countersCard)
+	topArea := container.NewVScroll(container.NewVBox(controls, topGrid))
 	eventsCard := wrapCard("Recent Events", t.recentEntry)
 
-	t.root = container.NewBorder(
-		container.NewVBox(controls, topGrid),
-		nil, nil, nil,
-		eventsCard,
-	)
+	split := container.NewVSplit(topArea, eventsCard)
+	split.Offset = 0.56
+	t.root = split
 	return t
 }
 

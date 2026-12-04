@@ -146,7 +146,7 @@ func newProvisioningTab(w fyne.Window, ctrl *app.Controller) *provisioningTab {
 		}
 		t.profileList.Refresh()
 		t.updatePreview()
-		dialog.ShowInformation("Saved", "Profile saved with DPAPI-encrypted password.", w)
+		ctrl.Notify("Profile saved with DPAPI-encrypted password.")
 	})
 	btnSaveProf.Importance = widget.HighImportance
 
@@ -194,7 +194,7 @@ func newProvisioningTab(w fyne.Window, ctrl *app.Controller) *provisioningTab {
 				dialog.ShowError(err, w)
 				return
 			}
-			dialog.ShowInformation("Queued", "Approved provisioning task queued for "+devKey, w)
+			ctrl.Notify("Approved provisioning task queued for " + devKey)
 		}, w)
 	})
 	t.btnApprove.Importance = widget.HighImportance
@@ -213,9 +213,8 @@ func newProvisioningTab(w fyne.Window, ctrl *app.Controller) *provisioningTab {
 				dialog.ShowError(err, w)
 				return
 			}
-			dialog.ShowInformation("Connection Request Sent",
-				fmt.Sprintf("Summoned %s (HTTP %d, auth=%s, %s).",
-					devKey, res.StatusCode, res.AuthUsed, res.Latency.Round(time.Millisecond)), w)
+			ctrl.Notify(fmt.Sprintf("Summoned %s (HTTP %d, auth=%s, %s)",
+				devKey, res.StatusCode, res.AuthUsed, res.Latency.Round(time.Millisecond)))
 		}()
 	})
 
@@ -250,7 +249,7 @@ func newProvisioningTab(w fyne.Window, ctrl *app.Controller) *provisioningTab {
 	}
 
 	leftPanel := container.NewBorder(
-		container.NewHBox(btnNewProf, btnDelProf),
+		toolbar(btnNewProf, btnDelProf),
 		nil, nil, nil,
 		t.profileList,
 	)
@@ -261,33 +260,33 @@ func newProvisioningTab(w fyne.Window, ctrl *app.Controller) *provisioningTab {
 			{widget.NewLabel("Destination ACS URL:"), t.acsURL},
 			{widget.NewLabel("Destination Username:"), t.username},
 			{widget.NewLabel("Destination Password:"), container.NewBorder(nil, nil, nil, t.chkShowPW, t.password)},
-			{widget.NewLabel("Periodic Inform Interval (s):"), t.piInterval},
+			{widget.NewLabel("Inform Interval (s):"), t.piInterval},
 		}),
-		container.NewHBox(t.chkSetPI, t.chkPIEn),
+		toolbar(t.chkSetPI, t.chkPIEn),
 		widget.NewLabel("Notes:"),
 		t.notes,
-		container.NewHBox(btnSaveProf),
+		toolbar(btnSaveProf),
 	)
 
-	previewBox := container.NewBorder(
-		container.NewBorder(nil, nil, widget.NewLabel("Target CPE:"), container.NewHBox(t.btnApprove, t.btnSummon), t.deviceSelect),
-		nil, nil, nil,
-		t.previewTable,
+	previewTop := container.NewVBox(
+		container.NewBorder(nil, nil, widget.NewLabel("Target CPE:"), nil, t.deviceSelect),
+		toolbar(t.btnApprove, t.btnSummon),
 	)
+	previewBox := container.NewBorder(previewTop, nil, nil, nil, t.previewTable)
 
-	queueBox := container.NewBorder(nil, container.NewHBox(btnCancelTask), nil, nil, t.taskTable)
+	queueBox := container.NewBorder(nil, toolbar(btnCancelTask), nil, nil, t.taskTable)
 	bottomTabs := container.NewAppTabs(
 		container.NewTabItem("Pending & Active Tasks", queueBox),
 		container.NewTabItem("Session Provisioning History", t.histTable),
 	)
 
-	rightTop := container.NewVSplit(wrapCard("Profile Editor", editorForm), wrapCard("Configuration Preview", previewBox))
-	rightTop.Offset = 0.55
+	rightTop := container.NewVSplit(wrapCard("Profile Editor", container.NewVScroll(editorForm)), wrapCard("Configuration Preview", previewBox))
+	rightTop.Offset = 0.52
 	rightAll := container.NewVSplit(rightTop, bottomTabs)
 	rightAll.Offset = 0.65
 
 	mainSplit := container.NewHSplit(wrapCard("Profiles", leftPanel), rightAll)
-	mainSplit.Offset = 0.2
+	mainSplit.Offset = 0.22
 	t.root = mainSplit
 	return t
 }

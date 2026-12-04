@@ -3,6 +3,7 @@ package gui
 import (
 	"context"
 	_ "embed"
+	"fmt"
 	"image/color"
 	"time"
 
@@ -32,7 +33,7 @@ func Run(ctrl *app.Controller) {
 	a.SetIcon(iconRes)
 
 	cfg := ctrl.Config()
-	th := newCompactTheme(cfg.GUI.Theme)
+	th := newCompactTheme(cfg.GUI.Theme, float32(cfg.GUI.UIScale))
 	a.Settings().SetTheme(th)
 
 	w := a.NewWindow("MiniACS — Offline CPE Provisioning & Diagnostic Utility")
@@ -41,16 +42,29 @@ func Run(ctrl *app.Controller) {
 
 	ww := float32(cfg.GUI.WindowWidth)
 	wh := float32(cfg.GUI.WindowHeight)
-	if ww < 800 {
-		ww = 1200
+	if ww < 640 {
+		ww = 1024
 	}
-	if wh < 600 {
-		wh = 800
+	if wh < 480 {
+		wh = 680
 	}
 	w.Resize(fyne.NewSize(ww, wh))
 
 	root, stopTicker := BuildMainUI(a, w, ctrl, th)
 	w.SetContent(root)
+
+	saveWindowSize := func() {
+		if w.Canvas() == nil {
+			return
+		}
+		sz := w.Canvas().Size()
+		if sz.Width >= 640 && sz.Height >= 480 {
+			c := ctrl.Config()
+			c.GUI.WindowWidth = int(sz.Width)
+			c.GUI.WindowHeight = int(sz.Height)
+			_ = ctrl.SaveConfig(c)
+		}
+	}
 
 	w.SetCloseIntercept(func() {
 		if ctrl.ServicesRunning() {
@@ -61,6 +75,7 @@ func Run(ctrl *app.Controller) {
 						return
 					}
 					go func() {
+						saveWindowSize()
 						ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 						defer cancel()
 						_ = ctrl.StopServices(ctx)
@@ -70,6 +85,7 @@ func Run(ctrl *app.Controller) {
 				}, w)
 			return
 		}
+		saveWindowSize()
 		stopTicker()
 		w.Close()
 	})
@@ -93,7 +109,8 @@ func Run(ctrl *app.Controller) {
 // Returns the root canvas object and a stop function for the ticker.
 func BuildMainUI(a fyne.App, w fyne.Window, ctrl *app.Controller, th *compactTheme) (fyne.CanvasObject, func()) {
 	if th == nil {
-		th = newCompactTheme(ctrl.Config().GUI.Theme)
+		cfg := ctrl.Config()
+		th = newCompactTheme(cfg.GUI.Theme, float32(cfg.GUI.UIScale))
 	}
 
 	bannerBg := canvas.NewRectangle(color.NRGBA{R: 217, G: 119, B: 6, A: 255})
@@ -101,8 +118,15 @@ func BuildMainUI(a fyne.App, w fyne.Window, ctrl *app.Controller, th *compactThe
 		"PROVISIONING MODE ACTIVE — Explicit device approval will send configuration-changing CWMP RPCs",
 		fyne.TextAlignCenter, fyne.TextStyle{Bold: true},
 	)
+	bannerText.Truncation = fyne.TextTruncateEllipsis
 	provBanner := container.NewStack(bannerBg, container.NewPadded(bannerText))
 	provBanner.Hide()
+
+	statusLeft := widget.NewLabel("Monitor | ACS: Stopped | Devices: 0")
+	statusRight := widget.NewLabel("")
+	statusRight.Truncation = fyne.TextTruncateEllipsis
+	statusRight.Alignment = fyne.TextAlignTrailing
+	statusBar := container.NewBorder(widget.NewSeparator(), nil, statusLeft, nil, statusRight)
 
 	dashTab := newDashboardTab(w, ctrl)
 	netTab := newNetworkTab(w, ctrl)
@@ -155,6 +179,15 @@ func BuildMainUI(a fyne.App, w fyne.Window, ctrl *app.Controller, th *compactThe
 		}
 		dashTab.setRecentLines(dashLines)
 		dhcpTab.setDHCPLogs(dhcpLines)
+
+		modeLbl := "Monitor"
+		if snap.Mode == config.ModeProvisioning {
+			modeLbl = "PROVISIONING"
+		}
+		statusLeft.SetText(fmt.Sprintf("%s | ACS: %s | Devices: %d", modeLbl, formatSvcStatus(snap.ACSStatus), len(snap.Devices)))
+		if snap.Notice != "" && !snap.NoticeTime.IsZero() {
+			statusRight.SetText(fmt.Sprintf("[%s] %s", snap.NoticeTime.Format("15:04:05"), snap.Notice))
+		}
 	}
 
 	applySnap(ctrl.Snapshot())
@@ -182,6 +215,6 @@ func BuildMainUI(a fyne.App, w fyne.Window, ctrl *app.Controller, th *compactThe
 		}
 	}
 
-	root := container.NewBorder(provBanner, nil, nil, nil, tabs)
+	root := container.NewBorder(provBanner, statusBar, nil, nil, tabs)
 	return root, stop
 }

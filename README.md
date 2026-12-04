@@ -92,3 +92,18 @@ go run ./tests/simulator/cmd/cpesim -url http://127.0.0.1:7547/ -model tr181 -se
 - **Implemented & Tested**: Isolated DHCPv4/DNS/CWMP services, full TR-069 RPC suite (`GPN`, `GPV`, `SPV`, `AddObject`, `DeleteObject`, `Reboot`, `FactoryReset`, `Download`), Connection Request (`MD5`/`SHA-256` Digest & Basic), DPAPI profile & Connection Request credentials, inline GenieACS-style Device Workspace, multi-DPI UI scaling, synthetic CPE simulator, integration & race tests, and standalone static Windows 7+ AMD64 packaging.
 - **Needs Physical Hardware Validation**: Elevated `netsh` adapter static IPv4 apply/restore, Windows Firewall rule lifecycle, live Ethernet DHCP broadcast & physical CPE Connection Request / tree discovery timing, and HiDPI / low-resolution rendering on physical Windows 7 machines.
 - **Not Implemented**: TLS/HTTPS ACS listener, IPv6.
+
+---
+
+## Credits & Acknowledgments
+
+MiniACS is built with and inspired by these open-source projects:
+
+- **[Go](https://go.dev/)** — Programming language, concurrency runtime, and standard library powering MiniACS.
+- **[GenieACS](https://github.com/genieacs/genieacs)** — Inspiration for the Device Workspace UX, per-parameter actions, auto-discovery, and auto-summon workflow.
+- **[Fyne](https://github.com/fyne-io/fyne)** — Cross-platform desktop GUI toolkit in Go.
+- **[miekg/dns](https://github.com/miekg/dns)** — Local authoritative UDP/TCP DNS responder.
+- **[insomniacslk/dhcp](https://github.com/insomniacslk/dhcp)** — Isolated DHCPv4 server and TR-069 Option 43/125 support.
+- **[Mesa3D](https://www.mesa3d.org/) & [pal1000/mesa-dist-win](https://github.com/pal1000/mesa-dist-win)** — Portable Windows OpenGL builds enabling RDP and legacy-GPU compatibility.
+- **[goversioninfo](https://github.com/josephspurrier/goversioninfo)** — Windows executable icon, manifest, and version-info embedding.
+- **[golang.org/x/sys](https://pkg.go.dev/golang.org/x/sys)** — Windows API bindings (DPAPI, adapter enumeration, UAC elevation).

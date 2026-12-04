@@ -16,7 +16,24 @@
 
 - **DHCP** tab: inspect active leases, MACs, hostnames, vendor class (`Option 60`), and Option 125 identity.
 - **DNS** tab: edit custom local `A` records (e.g., `acs.miniacs.lab -> 192.168.77.1`) and inspect live DNS queries.
-- **Devices** tab: click any column header to sort; click a row to open the **Device Explorer** with live-updating identity, Inform events, parameter search/filter, `W`/`R` flags, subtree discovery (**Discover Tree (GPN)** with `NextLevel` unchecked for full recursive `NextLevel=0` or checked for 1-level drill-down), **Read Values (GPV)**, **+ Add Instance (`AddObject`)**, **- Delete Instance (`DeleteObject`)**, **Edit Parameter (`SetParameterValues`)** (in Provisioning Mode, with **Queue & Summon**), **Summon CPE (Connection Request)**, **Reboot**, **Factory Reset**, **Push File (`Download`)**, **Export Params (JSON)**, and **Delete Device**. Use **Show Sensitive Values** (off by default) to inspect or copy unmasked credentials held in memory.
+- **Devices** tab: click any column header to sort; click a device row to open the inline **GenieACS-style Device Workspace** (no overflowing modal):
+  - **Workspace Header**: displays the device key, online status (`● Online now` / last inform age), pending task count, identity summary, and quick **Summon CPE** button.
+  - **Parameters** tab: live-updating parameter table (`Name`, `Value`, `Type`, `R/W`, `Actions`) with search filter, **Show Secrets** toggle, **Refresh All**, **Copy Value**, collapsible **Advanced CWMP Query & Object Instance Path**, and GenieACS-style per-row action icons (**Refresh**, **Edit** for writable/unknown leaves, **`+` AddObject** for objects, **`-` DeleteObject** for multi-instance `.<N>.` nodes). Editing prefills `xsi:type` learned from `GetParameterValues` responses.
+  - **Connection & Actions** tab: manage `ConnectionRequestUsername`/`Password`, inspect active credential resolution source, click **Save Creds Locally** (Monitor mode allowed) or **Push Creds to CPE (SPV)** (Provisioning mode), **Summon CPE Now**, **Reboot**, **Factory Reset**, **Push File (`Download`)**, **Export Params (JSON)**, and **Delete Device**.
+  - **Tasks & Faults** tab: inspect per-device task queue history and CWMP faults, **Retry** failed/expired/cancelled tasks, or **Cancel** pending tasks.
+  - **Overview** tab: full scrollable device identity, events, and provisioning summary.
+- **Why Password Parameters Show `(empty / write-only)`**:
+  - Per the BBF TR-069 / TR-098 / TR-181 specifications, CPEs must return an empty string (`""`) when reading password parameters (`ManagementServer.ConnectionRequestPassword`, `ManagementServer.Password`, Wi-Fi keys, etc.).
+  - MiniACS displays `(empty / write-only)` when a CPE returns empty (even with **Show Secrets** enabled), and preserves in-memory raw secrets that MiniACS itself wrote via `SetParameterValues` so follow-up readbacks never wipe them out.
+  - When triggering **Summon**, MiniACS resolves Connection Request credentials in order:
+    1. **Manual** non-empty inputs in the UI
+    2. **Saved per-device** DPAPI-encrypted credentials (`Save Creds Locally` or `Push Creds to CPE`)
+    3. **CPE-cached** non-empty in-memory parameters
+    4. **Default lab** DPAPI-encrypted credentials (configured in **Settings**)
+    5. **None** (open HTTP Connection Request)
+- **Settings** tab:
+  - **Appearance & DPI Scaling**: choose `Theme` (`system`/`light`/`dark`) and **UI Scale / Density** (`85%` to `150%`, default `100%`). MiniACS also remembers window dimensions across restarts (`1024x680` default). For extreme OS HiDPI overrides, set environment variable `FYNE_SCALE=1.25` before launch.
+  - **GenieACS-style Automation** (enabled by default): **Auto-Summon CPE when tasks are queued** (debounced) and **Auto-discover full parameter tree on first Inform/boot**, plus DPAPI-encrypted **Default CR Username / Password**.
 - **CWMP Inspector** tab: inspect formatted SOAP/XML exchanges (redacted by default, with a **Show Sensitive Values** toggle for in-memory inspection) and copy payloads to clipboard.
 - **Logs** tab: filter by level/module, search, pause/resume, and export sanitized logs.
 
@@ -60,6 +77,6 @@ If MiniACS terminated unexpectedly while holding a modified adapter:
 
 ## Implementation Status
 
-- **Implemented & Tested**: Full GUI workflow, Monitor/Provisioning mode gate, DPAPI profiles, loopback simulator testing, mock-runner network recovery.
-- **Implemented, Needs Hardware Validation**: Physical adapter static IPv4 apply/restore, live Windows Firewall rule management, physical CPE provisioning.
-- **Not Implemented**: Connection Request trigger, Reboot/Download RPCs, HTTPS ACS listener.
+- **Implemented & Tested**: Full GUI workflow, Monitor/Provisioning mode gate, DPAPI profiles & Connection Request credentials, inline Device Workspace, Auto-Summon & Auto-Discover, full TR-069 RPCs (`AddObject`, `DeleteObject`, `Reboot`, `FactoryReset`, `Download`), loopback simulator testing, mock-runner network recovery.
+- **Implemented, Needs Hardware Validation**: Physical adapter static IPv4 apply/restore, live Windows Firewall rule management, physical CPE provisioning, hardware Connection Request push/summon, real CPE full tree auto-discover timing, and HiDPI / low-res display rendering on physical Windows 7 hardware.
+- **Not Implemented**: HTTPS/TLS ACS listener, IPv6.

@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.4.0-win7] - 2026-12-04
+
+### Added & Improved
+- **GenieACS-style ACS Automation & Credential Handling**:
+  - **Write-Only Password Handling**: Empty TR-069 password readbacks (`ManagementServer.ConnectionRequestPassword`, `ManagementServer.Password`, etc.) display as `(empty / write-only)` instead of `***REDACTED***`, and never overwrite a previously known in-memory secret written by MiniACS via `SetParameterValues`.
+  - **DPAPI Connection Request Credentials**: Saved per-device and default lab Connection Request credentials (`DefaultConnReq` / `DeviceConnReq`) encrypted via Windows DPAPI, with automatic resolution priority (`manual -> saved-device -> cpe-cached -> default-lab -> none`) and **Save Creds Locally** / **Push Creds to CPE (SPV)** controls. Relaxed HTTP 401 auth handling to allow password-only auth.
+  - **Auto-Summon & Auto-Discover**: Enabled by default (configurable in **Settings**). New/booting CPEs automatically trigger full `GetParameterNames` + `GetParameterValues` tree discovery, and operator-queued tasks automatically trigger debounced HTTP Connection Requests ("Summon").
+  - **`xsi:type` Tracking & Task Retry**: Parsed `xsi:type` attributes on `ParameterValueStruct` values to prefill editor XSD types cleanly, plus `Queue.Retry` / **Tasks & Faults** inspection per device.
+- **DPI / Low-Resolution UI & GenieACS-Style Device Workspace (`internal/gui`)**:
+  - Replaced the fixed `980x770` Device Explorer modal with a responsive inline **Device Workspace** inside the **Devices** tab featuring header status pills (`Online now`, last inform, pending tasks, Summon) and sub-tabs (**Parameters** with per-row Refresh/Edit/+/- action icons and collapsible Advanced Query, **Connection & Actions**, **Tasks & Faults**, **Overview**).
+  - Added **UI Scale / Density** (`85%`–`150%`, default `100%`) in **Settings** (`ui_scale` persisted in `config.json`) alongside smart `1024x680` default window sizing and window dimension persistence.
+  - Made all tabs scroll-safe with `flowLayout` wrapping toolbars, `VSplit` + `VScroll` wrappers, and a bottom status bar (`ctrl.Notify`) replacing blocking routine popups.
+
 ## [1.3.0-win7] - 2026-12-03
 
 ### Added

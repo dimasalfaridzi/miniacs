@@ -8,8 +8,8 @@
 | Go | `go1.27.4 windows/amd64` | `C:\Program Files\Go\bin\go.exe` |
 | MSYS2 MinGW-w64 GCC | `16.2.0 (Rev7, Built by MSYS2 project)`, target `x86_64-w64-mingw32` | `C:\msys64\mingw64\bin\gcc.exe`, `g++.exe` |
 | MSYS2 Packages | `mingw-w64-x86_64-gcc 16.2.0-7`, `mingw-w64-x86_64-winpthreads 14.0.0.r770.g7e515116e-1` | `C:\msys64\mingw64` |
-| Fyne CLI | `v1.7.5` | `C:\Users\dimas\go\bin\fyne.exe` |
-| Git | `2.49.0.windows.1` | `C:\Users\dimas\scoop\shims\git.exe` |
+| Fyne CLI | `v1.7.5` | `%USERPROFILE%\go\bin\fyne.exe` |
+| Git | `2.49.0.windows.1` | `%USERPROFILE%\scoop\shims\git.exe` (or `C:\Program Files\Git\cmd\git.exe`) |
 | CGO env | `CGO_ENABLED=1`, `CC=gcc`, `CXX=g++`, `GOOS=windows`, `GOARCH=amd64` | — |
 
 ## 2. Symptoms
@@ -35,11 +35,9 @@
    - `pthread_once`
 3. **PATH search order & DLL shadowing**:
    Inspecting `$env:PATH` showed `C:\msys64\mingw64\bin` at the **very end** of `PATH`, preceded by third-party directories containing older copies of `libwinpthread-1.dll`:
-   - `C:\WSJT\wsjtx\bin\libwinpthread-1.dll` (`52,224` bytes, modified `2025-02-05`, `270` exports) — exports `clock_gettime`, **does not export `clock_gettime64`**.
-   - `C:\JTDX64\159-32A\bin\libwinpthread-1.dll` (`52,224` bytes, modified `2022-03-01`).
-   - `C:\msys64\mingw64\bin\libwinpthread-1.dll` (`71,775` bytes, modified `2026-12-02`, `316` exports) — exports `clock_gettime`, `clock_gettime32`, and `clock_gettime64`.
-   - Other `PATH` directories inspected: `C:\Program Files\MariaDB 11.8\bin\zlib1.dll` (different name from `libz-1.dll`), `C:\Users\dimas\AppData\Roaming\DevCon` (`devcon.exe` only).
-   Because `cc1.exe` lives in `lib\gcc\x86_64-w64-mingw32\16.2.0\` rather than `C:\msys64\mingw64\bin`, Windows DLL search falls back to `PATH` and loads `C:\WSJT\wsjtx\bin\libwinpthread-1.dll` instead of MSYS2's `libwinpthread-1.dll`, failing with `0xC0000139` when resolving `clock_gettime64`.
+   - An older third-party `libwinpthread-1.dll` earlier on `PATH` (for example, `52,224` bytes, `270` exports) exports `clock_gettime` but **does not export `clock_gettime64`**.
+   - `C:\msys64\mingw64\bin\libwinpthread-1.dll` (`71,775` bytes, `316` exports) exports `clock_gettime`, `clock_gettime32`, and `clock_gettime64`.
+   Because `cc1.exe` lives in `lib\gcc\x86_64-w64-mingw32\16.2.0\` rather than `C:\msys64\mingw64\bin`, Windows DLL search falls back to `PATH` and loads the older third-party `libwinpthread-1.dll` instead of MSYS2's `libwinpthread-1.dll`, failing with `0xC0000139` when resolving `clock_gettime64`.
 4. **MSYS2 package integrity, shell test, & Windows logs**:
    - `pacman -Qk` reported `0 missing files` across `mingw-w64-x86_64-gcc` (1163 files), `mingw-w64-x86_64-libwinpthread` (7 files), and `mingw-w64-x86_64-winpthreads` (18 files).
    - Inside the MSYS2 `MINGW64` environment (where `/mingw64/bin` precedes Windows `PATH`), `gcc` compiled and executed a test binary cleanly (`MSYS2_MINGW64_OK`).
@@ -50,7 +48,7 @@
 
 - **Project build/test scripts (`scripts/env.ps1`)** prepend `C:\msys64\mingw64\bin` to `PATH` for the active process only and set `CGO_ENABLED=1`, `CC=gcc`, `CXX=g++`, `GOOS=windows`, `GOARCH=amd64`.
 - **Static linking for release artifacts**: MiniACS builds pass `-extldflags=-static` so the resulting `MiniACS.exe` has **zero dependency on `libwinpthread-1.dll` / `libgcc` / `libstdc++`** and is unaffected by `PATH` shadowing on end-user systems.
-- **Persistent system PATH**: Persistent user/machine environment variables were **not** modified automatically. Once approved, moving `C:\msys64\mingw64\bin` ahead of `C:\WSJT\wsjtx\bin` and `C:\JTDX64\159-32A\bin` in the machine/user `PATH` resolves the issue globally without affecting WSJT-X or JTDX (which load DLLs from their own application directories).
+- **Persistent system PATH**: Persistent user/machine environment variables were **not** modified automatically. Moving `C:\msys64\mingw64\bin` ahead of any third-party directories containing `libwinpthread-1.dll` in the user/machine `PATH` resolves the issue globally without affecting those third-party applications (which load DLLs from their own application directories).
 
 ## 5. Acceptance Tests
 

@@ -28,7 +28,7 @@ type refreshable interface {
 
 // Run launches the MiniACS Fyne desktop GUI and blocks until closed.
 func Run(ctrl *app.Controller) {
-	a := fyneapp.NewWithID("com.klcbs.miniacs")
+	a := fyneapp.NewWithID("io.github.dimasalfaridzi.miniacs")
 	iconRes := fyne.NewStaticResource("icon.png", iconPNG)
 	a.SetIcon(iconRes)
 

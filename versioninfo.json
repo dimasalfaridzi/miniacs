@@ -20,7 +20,7 @@
   },
   "StringFileInfo": {
     "Comments": "Offline laboratory TR-069/CWMP CPE provisioning and diagnostic utility",
-    "CompanyName": "KLCBS-DEV",
+    "CompanyName": "MiniACS",
     "FileDescription": "MiniACS — Windows CPE Provisioning Utility",
     "FileVersion": "1.4.0.0",
     "InternalName": "MiniACS",

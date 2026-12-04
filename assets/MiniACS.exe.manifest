@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="KLCBS.MiniACS" type="win32"/>
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="MiniACS.Desktop" type="win32"/>
   <description>MiniACS — Windows Offline CPE Provisioning &amp; Diagnostic Utility</description>
   <dependency>
     <dependentAssembly>

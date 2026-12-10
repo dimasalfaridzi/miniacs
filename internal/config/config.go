@@ -31,6 +31,7 @@ const LoopbackAdapterName = "Loopback (test mode)"
 type PortDetectConfig struct {
 	AutoStart     bool   `json:"auto_start"`
 	EnableRaw     bool   `json:"enable_raw"`
+	OnlySubnet    bool   `json:"only_subnet"`
 	RawPortFilter string `json:"raw_port_filter"`
 	EnableProbe   bool   `json:"enable_probe"`
 	ProbePorts    string `json:"probe_ports"`
@@ -334,6 +335,7 @@ func Default() Config {
 		PortDetect: PortDetectConfig{
 			AutoStart:   false,
 			EnableRaw:   true,
+			OnlySubnet:  true,
 			EnableProbe: true,
 			ProbePorts:  "80, 443, 7547, 8000-8010, 8080, 8081, 8443, 9090, 30005",
 			Verbose:     false,

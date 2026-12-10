@@ -19,6 +19,8 @@ import (
 // Options configures the hybrid passive port detector (raw socket sniffer + TCP range probe listeners).
 type Options struct {
 	BindIP          netip.Addr
+	SubnetPrefix    netip.Prefix    // Isolated lab subnet for optional off-subnet/broadcast filtering
+	OnlySubnet      bool            // When true, Raw sniffer drops off-subnet hosts and broadcast/multicast chatter
 	SkipProbePorts  map[uint16]bool // MiniACS active TCP ports skipped by probe binding
 	IgnoreRawPorts  map[uint16]bool // High-noise control-plane ports (e.g., DNS 53, DHCP 67/68) ignored by raw sniffer
 	EnableRaw       bool
@@ -35,6 +37,7 @@ type ProgressSnapshot struct {
 	Running           bool
 	BindIP            string
 	Verbose           bool
+	OnlySubnet        bool
 	RawEnabled        bool
 	RawState          string
 	RawPacketsTotal   uint64
@@ -76,6 +79,7 @@ type Service struct {
 	rawFilter   PortFilter
 	running     bool
 	verbose     bool
+	onlySubnet  bool
 	rawState    string
 	probeState  string
 	probeTotal  int
@@ -99,6 +103,7 @@ func NewService(opts Options) *Service {
 	return &Service{
 		opts:       opts,
 		verbose:    opts.Verbose,
+		onlySubnet: opts.OnlySubnet,
 		rawState:   "Stopped",
 		probeState: "Stopped",
 		detections: make(map[string]*DetectedEntry),
@@ -283,6 +288,21 @@ func (s *Service) SetVerbose(v bool) {
 	s.mu.Unlock()
 }
 
+// SetOnlySubnet updates subnet-only raw filtering at runtime.
+func (s *Service) SetOnlySubnet(v bool) {
+	s.mu.Lock()
+	prev := s.onlySubnet
+	s.onlySubnet = v
+	if prev != v {
+		state := "disabled (showing all LAN traffic)"
+		if v {
+			state = "enabled (lab subnet only, ignoring broadcasts)"
+		}
+		s.addVerboseLocked("Subnet-only filter " + state)
+	}
+	s.mu.Unlock()
+}
+
 // Clear empties detected port rows and verbose progress logs.
 func (s *Service) Clear() {
 	s.mu.Lock()
@@ -299,6 +319,7 @@ func (s *Service) Progress() ProgressSnapshot {
 		Running:           s.running,
 		BindIP:            s.opts.BindIP.String(),
 		Verbose:           s.verbose,
+		OnlySubnet:        s.onlySubnet,
 		RawEnabled:        s.opts.EnableRaw,
 		RawState:          s.rawState,
 		RawPacketsTotal:   s.rawTotal.Load(),
@@ -383,6 +404,9 @@ func (s *Service) runRawLoop(stopCh <-chan struct{}) {
 			continue
 		}
 		if !isLoopback && pkt.SrcIP == bindIP {
+			continue
+		}
+		if s.isOnlySubnet() && s.opts.SubnetPrefix.IsValid() && !isAllowedBySubnet(pkt.SrcIP, pkt.DstIP, s.opts.SubnetPrefix) {
 			continue
 		}
 		if s.opts.IgnoreRawPorts != nil && s.opts.IgnoreRawPorts[pkt.DstPort] {
@@ -586,6 +610,39 @@ func (s *Service) addVerboseLocked(msg string) {
 		s.verboseLogs = s.verboseLogs[:len(s.verboseLogs)-drop]
 	}
 	s.verboseLogs = append(s.verboseLogs, line)
+}
+
+func (s *Service) isOnlySubnet() bool {
+	s.mu.RLock()
+	v := s.onlySubnet
+	s.mu.RUnlock()
+	return v
+}
+
+// isAllowedBySubnet accepts packets originating from prefix and aimed at a unicast IPv4
+// destination (local MiniACS IP or external IP routed via Option 3), filtering off-subnet
+// hosts and global/subnet broadcast/multicast chatter.
+func isAllowedBySubnet(srcIP, dstIP netip.Addr, prefix netip.Prefix) bool {
+	if !prefix.IsValid() || !prefix.Contains(srcIP) {
+		return false
+	}
+	if !dstIP.Is4() || dstIP == netip.IPv4Unspecified() || dstIP.IsMulticast() {
+		return false
+	}
+	b := dstIP.As4()
+	if b == [4]byte{255, 255, 255, 255} {
+		return false
+	}
+	addr4 := prefix.Addr().As4()
+	netInt := uint32(addr4[0])<<24 | uint32(addr4[1])<<16 | uint32(addr4[2])<<8 | uint32(addr4[3])
+	bits := prefix.Bits()
+	var mask uint32
+	if bits > 0 {
+		mask = ^uint32(0) << (32 - bits)
+	}
+	bcastInt := (netInt & mask) | (^mask)
+	dstInt := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+	return dstInt != bcastInt
 }
 
 func hostPart(addr net.Addr) string {

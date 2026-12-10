@@ -82,10 +82,11 @@ type Controller struct {
 	history         *provision.HistoryStore
 	sessions        *cwmp.SessionManager
 
-	dhcpSvc *dhcp.Service
-	dnsSvc  *dns.Service
-	acsSvc  *cwmp.Server
-	portSvc *portdetect.Service
+	dhcpSvc            *dhcp.Service
+	dnsSvc             *dns.Service
+	acsSvc             *cwmp.Server
+	portSvc            *portdetect.Service
+	portFirewallActive bool
 }
 
 // NewController initializes the application controller with loaded config and services.
@@ -637,6 +638,10 @@ func (c *Controller) stopNetworkServicesLocked(ctx context.Context) {
 	if c.portSvc != nil {
 		_ = c.portSvc.Stop(ctx)
 	}
+	if c.portFirewallActive {
+		_ = c.configurator.RemovePortDetectFirewallRule()
+		c.portFirewallActive = false
+	}
 	if c.dhcpSvc != nil {
 		_ = c.dhcpSvc.Stop(ctx)
 		c.dhcpSvc = nil
@@ -679,8 +684,17 @@ func (c *Controller) StartPortDetector(ctx context.Context) error {
 		ignoreRaw[uint16(cfg.DNS.Port)] = true
 	}
 
+	var subnetPrefix netip.Prefix
+	if cfg.Network.AdapterName == config.LoopbackAdapterName {
+		subnetPrefix = netip.MustParsePrefix("127.0.0.0/8")
+	} else if plen, ok := config.ParseSubnetMask(cfg.Network.SubnetMask); ok {
+		subnetPrefix = netip.PrefixFrom(bindIP, plen).Masked()
+	}
+
 	svc := portdetect.NewService(portdetect.Options{
 		BindIP:         bindIP,
+		SubnetPrefix:   subnetPrefix,
+		OnlySubnet:     cfg.PortDetect.OnlySubnet,
 		SkipProbePorts: skipProbe,
 		IgnoreRawPorts: ignoreRaw,
 		EnableRaw:      cfg.PortDetect.EnableRaw,
@@ -715,11 +729,35 @@ func (c *Controller) StartPortDetector(ctx context.Context) error {
 		Logger: c.detectLog,
 	})
 
+	fwAdded := false
+	if cfg.Network.AdapterName != config.LoopbackAdapterName && cfg.Network.CreateFirewallRules && c.configurator.IsElevated() && cfg.PortDetect.EnableProbe {
+		if parsedPorts, pErr := portdetect.ParsePortSpec(cfg.PortDetect.ProbePorts); pErr == nil && len(parsedPorts) > 0 {
+			var fwPorts []uint16
+			for _, p := range parsedPorts {
+				if !skipProbe[p] {
+					fwPorts = append(fwPorts, p)
+				}
+			}
+			if compactSpec := portdetect.FormatPortSpec(fwPorts); compactSpec != "" {
+				if fwErr := c.configurator.AddPortDetectFirewallRule(cfg.Network.LocalIP, cfg.Network.SubnetMask, compactSpec); fwErr != nil {
+					c.detectLog.Warn("Failed to create temporary PortDetect firewall rule", "error", fwErr)
+				} else {
+					fwAdded = true
+					c.detectLog.Info("Created temporary PortDetect firewall rule", "ports", compactSpec)
+				}
+			}
+		}
+	}
+
 	if err := svc.Start(ctx); err != nil {
+		if fwAdded {
+			_ = c.configurator.RemovePortDetectFirewallRule()
+		}
 		return err
 	}
 	c.mu.Lock()
 	c.portSvc = svc
+	c.portFirewallActive = fwAdded
 	c.mu.Unlock()
 
 	p := svc.Progress()
@@ -729,13 +767,21 @@ func (c *Controller) StartPortDetector(ctx context.Context) error {
 
 // StopPortDetector stops active port detection while retaining captured entries in memory.
 func (c *Controller) StopPortDetector(ctx context.Context) error {
-	c.mu.RLock()
+	c.mu.Lock()
 	svc := c.portSvc
-	c.mu.RUnlock()
+	fwActive := c.portFirewallActive
+	c.portFirewallActive = false
+	c.mu.Unlock()
 	if svc == nil {
+		if fwActive {
+			_ = c.configurator.RemovePortDetectFirewallRule()
+		}
 		return nil
 	}
 	err := svc.Stop(ctx)
+	if fwActive {
+		_ = c.configurator.RemovePortDetectFirewallRule()
+	}
 	if err == nil {
 		c.Notify("Port Detector stopped (detected results retained).")
 	}
@@ -760,6 +806,16 @@ func (c *Controller) SetPortDetectVerbose(v bool) {
 	c.mu.RUnlock()
 	if svc != nil {
 		svc.SetVerbose(v)
+	}
+}
+
+// SetPortDetectOnlySubnet updates lab-subnet filtering on any running Port Detector.
+func (c *Controller) SetPortDetectOnlySubnet(v bool) {
+	c.mu.RLock()
+	svc := c.portSvc
+	c.mu.RUnlock()
+	if svc != nil {
+		svc.SetOnlySubnet(v)
 	}
 }
 
@@ -1260,6 +1316,7 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 	}
 	portProg := portdetect.ProgressSnapshot{
 		RawEnabled:   cfg.PortDetect.EnableRaw,
+		OnlySubnet:   cfg.PortDetect.OnlySubnet,
 		RawState:     "Stopped",
 		ProbeEnabled: cfg.PortDetect.EnableProbe,
 		ProbeState:   "Stopped",

@@ -162,9 +162,44 @@ func TestConfiguratorNeedsAdmin(t *testing.T) {
 		IsElevated:   func() bool { return false },
 		RecoveryPath: filepath.Join(t.TempDir(), "recovery.json"),
 	}
-	err := cfg.Apply(Adapter{Name: "Ethernet 2"}, "192.168.77.1", "255.255.255.0")
-	if !errors.Is(err, ErrNeedAdmin) {
+	if err := cfg.Apply(Adapter{Name: "Ethernet 2"}, "192.168.77.1", "255.255.255.0"); !errors.Is(err, ErrNeedAdmin) {
 		t.Fatalf("expected ErrNeedAdmin, got %v", err)
+	}
+}
+
+func TestConfiguratorPortDetectFirewallLifecycle(t *testing.T) {
+	recPath := filepath.Join(t.TempDir(), "recovery.json")
+	runner := &fakeRunner{}
+	cfg := &Configurator{
+		Runner:       runner,
+		IsElevated:   func() bool { return true },
+		RecoveryPath: recPath,
+	}
+
+	if err := cfg.AddPortDetectFirewallRule("192.168.77.1", "255.255.255.0", "80,443,8000-8010"); err != nil {
+		t.Fatalf("AddPortDetectFirewallRule: %v", err)
+	}
+	pend, err := cfg.PendingRecovery()
+	if err != nil || pend == nil || len(pend.FirewallRules) != 1 || pend.FirewallRules[0] != PortDetectFirewallRuleName {
+		t.Fatalf("expected PortDetectFirewallRule in recovery.json, got %+v err=%v", pend, err)
+	}
+
+	var sawAdd bool
+	for _, c := range runner.cmds {
+		j := strings.Join(c.args, " ")
+		if strings.Contains(j, "name=MiniACS-Temp-PortDetect") && strings.Contains(j, "localport=80,443,8000-8010") && strings.Contains(j, "remoteip=192.168.77.0/24") {
+			sawAdd = true
+		}
+	}
+	if !sawAdd {
+		t.Fatalf("expected scoped PortDetect add rule command, got %+v", runner.cmds)
+	}
+
+	if err := cfg.RemovePortDetectFirewallRule(); err != nil {
+		t.Fatalf("RemovePortDetectFirewallRule: %v", err)
+	}
+	if pendAfter, err := cfg.PendingRecovery(); err != nil || pendAfter != nil {
+		t.Fatalf("expected empty recovery.json removed after RemovePortDetectFirewallRule, got %+v err=%v", pendAfter, err)
 	}
 }
 

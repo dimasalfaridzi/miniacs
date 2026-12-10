@@ -20,12 +20,13 @@ type portDetectTab struct {
 	w    fyne.Window
 	ctrl *app.Controller
 
-	chkRaw       *widget.Check
-	chkProbe     *widget.Check
-	chkVerbose   *widget.Check
-	chkAutoStart *widget.Check
-	probeEntry   *widget.Entry
-	rawFilter    *widget.Entry
+	chkRaw        *widget.Check
+	chkOnlySubnet *widget.Check
+	chkProbe      *widget.Check
+	chkVerbose    *widget.Check
+	chkAutoStart  *widget.Check
+	probeEntry    *widget.Entry
+	rawFilter     *widget.Entry
 
 	btnStart    *widget.Button
 	btnStop     *widget.Button
@@ -38,7 +39,8 @@ type portDetectTab struct {
 	detTable   *widget.Table
 	logEntry   *widget.Entry
 
-	suppressVerbose bool
+	suppressVerbose    bool
+	suppressOnlySubnet bool
 }
 
 func newPortDetectTab(w fyne.Window, ctrl *app.Controller) *portDetectTab {
@@ -59,6 +61,17 @@ func newPortDetectTab(w fyne.Window, ctrl *app.Controller) *portDetectTab {
 
 	t.chkRaw = widget.NewCheck("Raw Sniffer (All 65,535 TCP/UDP — Admin)", nil)
 	t.chkRaw.SetChecked(cfg.PortDetect.EnableRaw)
+
+	t.chkOnlySubnet = widget.NewCheck("Only lab subnet (ignore off-subnet & broadcasts)", func(checked bool) {
+		if t.suppressOnlySubnet {
+			return
+		}
+		ctrl.SetPortDetectOnlySubnet(checked)
+		c := ctrl.Config()
+		c.PortDetect.OnlySubnet = checked
+		_ = ctrl.SaveConfig(c)
+	})
+	t.chkOnlySubnet.SetChecked(cfg.PortDetect.OnlySubnet)
 
 	t.chkProbe = widget.NewCheck("TCP Probe Listeners (HTTP Path / TLS SNI)", nil)
 	t.chkProbe.SetChecked(cfg.PortDetect.EnableProbe)
@@ -86,6 +99,7 @@ func newPortDetectTab(w fyne.Window, ctrl *app.Controller) *portDetectTab {
 	savePortDetectCfg := func(notify bool) bool {
 		c := ctrl.Config()
 		c.PortDetect.EnableRaw = t.chkRaw.Checked
+		c.PortDetect.OnlySubnet = t.chkOnlySubnet.Checked
 		c.PortDetect.EnableProbe = t.chkProbe.Checked
 		c.PortDetect.Verbose = t.chkVerbose.Checked
 		c.PortDetect.AutoStart = t.chkAutoStart.Checked
@@ -177,11 +191,11 @@ func newPortDetectTab(w fyne.Window, ctrl *app.Controller) *portDetectTab {
 		}
 	})
 
-	hint := widget.NewLabel("Tip: Enable Catch-all DNS on the DNS tab for unknown domains, or DHCP Option 3 (Advertise Router) for hardcoded external IPs.")
+	hint := widget.NewLabel("Tip: Enable Catch-all DNS (DNS tab) for unknown domains or DHCP Option 3 for hardcoded IPs. Enable 'Create temporary Windows Firewall rules' (Network tab, Admin) so Probe Listeners accept inbound SYN packets.")
 	hint.Wrapping = fyne.TextWrapWord
 
 	topForm := container.NewVBox(
-		toolbar(t.chkRaw, t.chkProbe, t.chkVerbose, t.chkAutoStart),
+		toolbar(t.chkRaw, t.chkOnlySubnet, t.chkProbe, t.chkVerbose, t.chkAutoStart),
 		kvGrid([][2]fyne.CanvasObject{
 			{widget.NewLabel("Probe Ports / Ranges:"), t.probeEntry},
 			{widget.NewLabel("Raw Port Filter:"), t.rawFilter},
@@ -213,6 +227,11 @@ func (t *portDetectTab) refresh(snap app.DashboardSnapshot) {
 		t.suppressVerbose = true
 		t.chkVerbose.SetChecked(p.Verbose)
 		t.suppressVerbose = false
+	}
+	if t.chkOnlySubnet.Checked != p.OnlySubnet {
+		t.suppressOnlySubnet = true
+		t.chkOnlySubnet.SetChecked(p.OnlySubnet)
+		t.suppressOnlySubnet = false
 	}
 
 	if p.Running {

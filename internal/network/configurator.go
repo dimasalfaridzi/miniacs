@@ -219,6 +219,87 @@ func (c *Configurator) AddFirewallRules(localIP, mask string, dhcp bool, dns boo
 	return c.saveRecovery(st)
 }
 
+// PortDetectFirewallRuleName is the scoped inbound firewall rule used while TCP Port Detector probes run.
+const PortDetectFirewallRuleName = "MiniACS-Temp-PortDetect"
+
+// AddPortDetectFirewallRule creates a narrowly scoped inbound TCP firewall rule allowing the
+// configured lab subnet to reach localPorts on localIP while Port Detector probes run.
+func (c *Configurator) AddPortDetectFirewallRule(localIP, mask, localPorts string) error {
+	if !c.isElevated() {
+		return ErrNeedAdmin
+	}
+	ip, err := netip.ParseAddr(localIP)
+	if err != nil {
+		return fmt.Errorf("invalid local IP: %w", err)
+	}
+	plen, ok := config.ParseSubnetMask(mask)
+	if !ok {
+		return fmt.Errorf("invalid subnet mask %q", mask)
+	}
+	localPorts = strings.TrimSpace(localPorts)
+	if localPorts == "" {
+		return nil
+	}
+	subnet := netip.PrefixFrom(ip, plen).Masked().String()
+
+	st, err := c.PendingRecovery()
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		st = &RecoveryState{
+			Timestamp: time.Now().UTC(),
+			PID:       os.Getpid(),
+		}
+	}
+
+	_, _ = c.Runner.Run("netsh", "advfirewall", "firewall", "delete", "rule", "name="+PortDetectFirewallRuleName)
+	out, err := c.Runner.Run("netsh", "advfirewall", "firewall", "add", "rule",
+		"name="+PortDetectFirewallRuleName,
+		"dir=in",
+		"action=allow",
+		"protocol=TCP",
+		"localport="+localPorts,
+		"localip="+localIP,
+		"remoteip="+subnet,
+	)
+	if err != nil {
+		return fmt.Errorf("add firewall rule %s failed (%s): %w", PortDetectFirewallRuleName, out, err)
+	}
+	if !containsStr(st.FirewallRules, PortDetectFirewallRuleName) {
+		st.FirewallRules = append(st.FirewallRules, PortDetectFirewallRuleName)
+	}
+	return c.saveRecovery(st)
+}
+
+// RemovePortDetectFirewallRule deletes the temporary Port Detector firewall rule and removes
+// its entry from recovery.json (removing recovery.json if nothing else remains pending).
+func (c *Configurator) RemovePortDetectFirewallRule() error {
+	if !c.isElevated() {
+		return nil
+	}
+	_, _ = c.Runner.Run("netsh", "advfirewall", "firewall", "delete", "rule", "name="+PortDetectFirewallRuleName)
+
+	st, err := c.PendingRecovery()
+	if err != nil || st == nil {
+		return nil
+	}
+	kept := make([]string, 0, len(st.FirewallRules))
+	for _, r := range st.FirewallRules {
+		if r != PortDetectFirewallRuleName {
+			kept = append(kept, r)
+		}
+	}
+	st.FirewallRules = kept
+	if st.AdapterName == "" && len(st.FirewallRules) == 0 {
+		if c.RecoveryPath != "" {
+			_ = os.Remove(c.RecoveryPath)
+		}
+		return nil
+	}
+	return c.saveRecovery(st)
+}
+
 // RemoveFirewallRules deletes the named temporary MiniACS firewall rules.
 func (c *Configurator) RemoveFirewallRules(names []string) error {
 	if len(names) == 0 {

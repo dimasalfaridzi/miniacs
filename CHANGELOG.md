@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.5.1-win7] - 2026-12-10
+
+### Added & Fixed
+- **Scoped Port Detector Firewall Rule (`internal/network`, `internal/app`)**:
+  - When **Create temporary Windows Firewall rules** is enabled as Administrator, starting **Port Detector** now creates a scoped inbound rule (`MiniACS-Temp-PortDetect`) restricted to the lab IP/subnet and active TCP Probe ports/ranges so Windows Firewall does not drop inbound `SYN` packets before Probe Listeners can peek HTTP paths or TLS SNI.
+  - The rule is automatically removed on detector stop, service stop, and `recovery.json` cleanup (`RemovePortDetectFirewallRule` / `scripts/recover-network.ps1`).
+- **Lab-Subnet Raw Sniffer Filter (`internal/portdetect`, `internal/gui`)**:
+  - Added **Only lab subnet (ignore off-subnet & broadcasts)** toggle (enabled by default, live-toggleable) to suppress unrelated broadcast/multicast and foreign-subnet chatter while preserving local and Option-3 unicast detections.
+
 ## [1.5.0-win7] - 2026-12-10
 
 ### Added

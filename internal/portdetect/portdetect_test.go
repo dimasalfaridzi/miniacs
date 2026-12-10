@@ -239,3 +239,33 @@ func TestServiceProbeRangeAndProgressOnLoopback(t *testing.T) {
 		t.Fatalf("unexpected detection on port 2: %+v", d2)
 	}
 }
+
+func TestFormatPortSpecAndSubnetFilter(t *testing.T) {
+	got := FormatPortSpec([]uint16{8080, 80, 8001, 8000, 8002, 443, 80})
+	if got != "80,443,8000-8002,8080" {
+		t.Fatalf("FormatPortSpec got %q, want %q", got, "80,443,8000-8002,8080")
+	}
+
+	pfx := netip.MustParsePrefix("192.168.77.0/24")
+	allowCases := [][2]string{
+		{"192.168.77.100", "192.168.77.1"},
+		{"192.168.77.100", "203.0.113.50"},
+	}
+	for _, tc := range allowCases {
+		if !isAllowedBySubnet(netip.MustParseAddr(tc[0]), netip.MustParseAddr(tc[1]), pfx) {
+			t.Fatalf("expected %s -> %s allowed in %s", tc[0], tc[1], pfx)
+		}
+	}
+
+	blockCases := [][2]string{
+		{"192.168.88.103", "255.255.255.255"},
+		{"192.168.192.57", "192.168.192.255"},
+		{"192.168.77.100", "192.168.77.255"},
+		{"192.168.77.100", "224.0.0.251"},
+	}
+	for _, tc := range blockCases {
+		if isAllowedBySubnet(netip.MustParseAddr(tc[0]), netip.MustParseAddr(tc[1]), pfx) {
+			t.Fatalf("expected %s -> %s blocked by %s filter", tc[0], tc[1], pfx)
+		}
+	}
+}

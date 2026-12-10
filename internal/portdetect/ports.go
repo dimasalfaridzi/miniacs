@@ -104,3 +104,48 @@ func (f PortFilter) Match(port uint16) bool {
 	_, ok := f.set[port]
 	return ok
 }
+
+// FormatPortSpec compresses a port slice into a compact netsh-compatible string
+// with no spaces (for example: "80,443,8000-8010,8080").
+func FormatPortSpec(ports []uint16) string {
+	if len(ports) == 0 {
+		return ""
+	}
+	seen := make(map[uint16]struct{}, len(ports))
+	uniq := make([]uint16, 0, len(ports))
+	for _, p := range ports {
+		if p == 0 {
+			continue
+		}
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			uniq = append(uniq, p)
+		}
+	}
+	if len(uniq) == 0 {
+		return ""
+	}
+	sort.Slice(uniq, func(i, j int) bool { return uniq[i] < uniq[j] })
+
+	var parts []string
+	start := uniq[0]
+	end := uniq[0]
+	flush := func() {
+		if start == end {
+			parts = append(parts, strconv.Itoa(int(start)))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d-%d", start, end))
+		}
+	}
+	for i := 1; i < len(uniq); i++ {
+		if uniq[i] == end+1 {
+			end = uniq[i]
+		} else {
+			flush()
+			start = uniq[i]
+			end = uniq[i]
+		}
+	}
+	flush()
+	return strings.Join(parts, ",")
+}

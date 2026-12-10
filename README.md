@@ -11,7 +11,9 @@
 - **Isolated Network Services**:
   - Windows network adapter enumeration and strict isolation validation (blocks interfaces with default gateways or overlapping subnets; saves `recovery.json` for automatic `netsh` IPv4 and temporary firewall cleanup).
   - Built-in isolated DHCPv4 server with TR-069 Option 43 and Option 125 support.
-  - Local authoritative UDP/TCP DNS responder (with custom `A` records and query diagnostics).
+  - Local authoritative UDP/TCP DNS responder (with custom `A` records, query diagnostics, and optional Catch-All DNS resolution for unknown CPE domains).
+- **Client Port Detection**:
+  - Passive Winsock2 (`SIO_RCVALL`) all-port TCP/UDP sniffer + configurable TCP port/range probe listeners (`8000-8090`, etc.) with HTTP URL path & TLS SNI peeking, live binding progress bar, verbose logging, and one-click Apply to ACS Listen Port.
 - **TR-069 / CWMP ACS Engine (`cwmp-1-0` through `cwmp-1-4`)**:
   - Full RPC support: `Inform`, `GetRPCMethods`, `GetParameterNames`, `GetParameterValues`, `SetParameterValues` (with `xsi:type` parsing and prefill), `AddObject`, `DeleteObject`, `Reboot`, `FactoryReset`, `Download` (token-scoped isolated `/files/` HTTP staging), and `TransferComplete`.
   - Outbound HTTP Connection Request (**Summon**) client supporting RFC 2617/7616 Digest (`MD5`, `SHA-256`) and Basic auth scoped strictly to the isolated provisioning subnet.
@@ -19,7 +21,7 @@
   - **Auto-Discover Tree** & **Auto-Summon**: Automatically discovers the full parameter tree (`GPN` + `GPV`) on first `Inform`/boot and triggers debounced Connection Requests when tasks are queued (both configurable in **Settings**).
   - **Write-Only Password Handling & DPAPI Creds**: Properly displays `(empty / write-only)` when CPEs return empty strings for password parameters per TR-069 specs, retains known secrets pushed via `SetParameterValues`, and stores per-device and default Connection Request credentials using **Windows DPAPI**.
 - **Responsive Multi-DPI Desktop UI**:
-  - 9-tab Fyne v2 interface (`Dashboard`, `Network`, `DHCP`, `DNS`, `Devices`, `Provisioning`, `CWMP Inspector`, `Logs`, `Settings`) with `light` / `dark` / `system` themes and configurable **UI Scale** (`85%`–`150%`, plus `FYNE_SCALE` env override).
+  - 10-tab Fyne v2 interface (`Dashboard`, `Network`, `DHCP`, `DNS`, `Port Detector`, `Devices`, `Provisioning`, `CWMP Inspector`, `Logs`, `Settings`) with `light` / `dark` / `system` themes and configurable **UI Scale** (`85%`–`150%`, plus `FYNE_SCALE` env override).
   - Inline master/detail **Device Workspace** (`Parameters` with per-row Refresh / Edit / `+` / `−` action icons, `Connection & Actions`, `Tasks & Faults`, `Overview`) and bottom live status bar.
 - **Safety & Security**:
   - Starts in read-only **Monitor Mode** by default; configuration-changing RPCs require explicit switch to **Provisioning Mode** and confirmation.
@@ -61,7 +63,7 @@ cd miniACS
 .\scripts\test.ps1 -Race
 
 # Build standalone static executables (dist\win7\MiniACS.exe + MiniACS-debug.exe)
-.\scripts\build.ps1 -Version 1.4.0-win7 -IncludeMesa
+.\scripts\build.ps1 -Version 1.5.0-win7 -IncludeMesa
 ```
 
 ---

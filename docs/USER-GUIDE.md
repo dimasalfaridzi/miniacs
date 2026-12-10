@@ -15,7 +15,12 @@
 ## 2. Inspecting CPEs & Protocol Exchanges
 
 - **DHCP** tab: inspect active leases, MACs, hostnames, vendor class (`Option 60`), and Option 125 identity.
-- **DNS** tab: edit custom local `A` records (e.g., `acs.miniacs.lab -> 192.168.77.1`) and inspect live DNS queries.
+- **DNS** tab: edit custom local `A` records (e.g., `acs.miniacs.lab -> 192.168.77.1`), enable **Catch-all DNS** (resolves unknown `A` queries to MiniACS's IP so CPEs proceed to TCP connect), and inspect live DNS queries.
+- **Port Detector** tab: discover which destination TCP/UDP ports (and HTTP URL paths or TLS SNI hostnames) connected CPEs attempt to reach:
+  - **Raw Sniffer (All 65,535 TCP/UDP — Admin)**: Uses Windows `SIO_RCVALL` strictly on MiniACS's bind IP (requires Administrator; optionally filter by port/range in **Raw Port Filter**).
+  - **TCP Probe Listeners (HTTP Path / TLS SNI)**: Accepts single ports and inclusive ranges (e.g. `80, 443, 7547, 8000-8010, 8080`, up to `2048` ports), showing a live binding progress bar (`bound / skipped / failed`), HTTP method + path + `Host`, and TLS SNI extraction.
+  - **Verbose progress & packet log**: Live toggleable progress/packet trace (`DETECT` module), **Clear Results**, and **Use Selected as ACS Port** (copies detected port and HTTP path into MiniACS's ACS settings).
+  - Note: For hardcoded external IP URLs on a CPE, also enable **Advertise MiniACS IP as default router (Opt 3)** on the **DHCP** tab so packets route to MiniACS's NIC (no traffic is forwarded).
 - **Devices** tab: click any column header to sort; click a device row to open the inline **GenieACS-style Device Workspace** (no overflowing modal):
   - **Workspace Header**: displays the device key, online status (`● Online now` / last inform age), pending task count, identity summary, and quick **Summon CPE** button.
   - **Parameters** tab: live-updating parameter table (`Name`, `Value`, `Type`, `R/W`, `Actions`) with search filter, **Show Secrets** toggle, **Refresh All**, **Copy Value**, collapsible **Advanced CWMP Query & Object Instance Path**, and GenieACS-style per-row action icons (**Refresh**, **Edit** for writable/unknown leaves, **`+` AddObject** for objects, **`-` DeleteObject** for multi-instance `.<N>.` nodes). Editing prefills `xsi:type` learned from `GetParameterValues` responses.

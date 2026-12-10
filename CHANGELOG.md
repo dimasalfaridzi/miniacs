@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.5.0-win7] - 2026-12-10
+
+### Added
+- **Client Port Detection & Catch-All DNS (`internal/portdetect`, `internal/dns`, `internal/gui/tab_portdetect.go`)**:
+  - **Passive Raw-Socket Sniffer (`SIO_RCVALL`)**: Captures all TCP (`SYN`) and UDP destination ports (1–65,535, or filtered by single/range spec) strictly on MiniACS's isolated interface using built-in Windows Winsock2 (requires Administrator; no Npcap/WinPcap needed), with DNS hostname correlation.
+  - **Multi-Port & Range TCP Probe Listeners**: Accepts comma-separated ports and inclusive ranges (e.g. `80, 443, 7547, 8000-8010, 8080-8090`, up to `2048` listeners), peeks HTTP methods/paths/`Host` headers and TLS ClientHello SNI hostnames (redacting credentials and never forwarding traffic), and merges hits seamlessly (`Raw+Probe`).
+  - **Verbose Progress & Live Feedback**: Asynchronous probe binding updates a live progress bar, bound/skipped/failed counters, raw packet counters, and a live-togglable verbose log (`DETECT` module).
+  - **Catch-All DNS Option**: Optional toggle on the **DNS** tab resolving unknown `A` queries to MiniACS's IP so CPEs with unfamiliar ACS domain names proceed to TCP connect and reveal their target port.
+  - **One-Click Apply Detected Port**: Apply any detected port (and HTTP URL path) directly to MiniACS's ACS listener configuration from the **Port Detector** tab.
+
 ## [1.4.0-win7] - 2026-12-04
 
 ### Added & Improved

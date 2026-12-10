@@ -18,18 +18,19 @@ import (
 
 // Options configures the hybrid passive port detector (raw socket sniffer + TCP range probe listeners).
 type Options struct {
-	BindIP          netip.Addr
-	SubnetPrefix    netip.Prefix    // Isolated lab subnet for optional off-subnet/broadcast filtering
-	OnlySubnet      bool            // When true, Raw sniffer drops off-subnet hosts and broadcast/multicast chatter
-	SkipProbePorts  map[uint16]bool // MiniACS active TCP ports skipped by probe binding
-	IgnoreRawPorts  map[uint16]bool // High-noise control-plane ports (e.g., DNS 53, DHCP 67/68) ignored by raw sniffer
-	EnableRaw       bool
-	RawPortFilter   string
-	EnableProbe     bool
-	ProbePortSpec   string
-	Verbose         bool
-	LookupRecentDNS func(srcIP string, window time.Duration) string
-	Logger          *logging.Logger
+	BindIP           netip.Addr
+	SubnetPrefix     netip.Prefix    // Isolated lab subnet for optional off-subnet/broadcast filtering
+	OnlySubnet       bool            // When true, Raw sniffer drops off-subnet hosts and broadcast/multicast chatter
+	SkipProbePorts   map[uint16]bool // MiniACS active TCP ports skipped by probe binding
+	IgnoreRawPorts   map[uint16]bool // High-noise control-plane ports (e.g., DNS 53, DHCP 67/68) ignored by raw sniffer
+	EnableRaw        bool
+	RawPortFilter    string
+	EnableProbe      bool
+	ProbePortSpec    string
+	RespondHTTPCheck bool // Reply HTTP 200/204 to GET/HEAD connectivity checks on Probe listeners
+	Verbose          bool
+	LookupRecentDNS  func(srcIP string, window time.Duration) string
+	Logger           *logging.Logger
 }
 
 // ProgressSnapshot reports live binding progress, sniffer state, and packet counters for UI polling.
@@ -38,6 +39,7 @@ type ProgressSnapshot struct {
 	BindIP            string
 	Verbose           bool
 	OnlySubnet        bool
+	RespondHTTPCheck  bool
 	RawEnabled        bool
 	RawState          string
 	RawPacketsTotal   uint64
@@ -80,6 +82,7 @@ type Service struct {
 	running     bool
 	verbose     bool
 	onlySubnet  bool
+	respondHTTP bool
 	rawState    string
 	probeState  string
 	probeTotal  int
@@ -101,13 +104,14 @@ type Service struct {
 // NewService constructs a configured Port Detector Service.
 func NewService(opts Options) *Service {
 	return &Service{
-		opts:       opts,
-		verbose:    opts.Verbose,
-		onlySubnet: opts.OnlySubnet,
-		rawState:   "Stopped",
-		probeState: "Stopped",
-		detections: make(map[string]*DetectedEntry),
-		rawFD:      invalidRawHandle,
+		opts:        opts,
+		verbose:     opts.Verbose,
+		onlySubnet:  opts.OnlySubnet,
+		respondHTTP: opts.RespondHTTPCheck,
+		rawState:    "Stopped",
+		probeState:  "Stopped",
+		detections:  make(map[string]*DetectedEntry),
+		rawFD:       invalidRawHandle,
 	}
 }
 
@@ -320,6 +324,7 @@ func (s *Service) Progress() ProgressSnapshot {
 		BindIP:            s.opts.BindIP.String(),
 		Verbose:           s.verbose,
 		OnlySubnet:        s.onlySubnet,
+		RespondHTTPCheck:  s.respondHTTP,
 		RawEnabled:        s.opts.EnableRaw,
 		RawState:          s.rawState,
 		RawPacketsTotal:   s.rawTotal.Load(),
@@ -409,10 +414,14 @@ func (s *Service) runRawLoop(stopCh <-chan struct{}) {
 		if s.isOnlySubnet() && s.opts.SubnetPrefix.IsValid() && !isAllowedBySubnet(pkt.SrcIP, pkt.DstIP, s.opts.SubnetPrefix) {
 			continue
 		}
-		if s.opts.IgnoreRawPorts != nil && s.opts.IgnoreRawPorts[pkt.DstPort] {
-			continue
-		}
-		if !s.rawFilter.Match(pkt.DstPort) {
+		if pkt.Proto != "ICMP" {
+			if s.opts.IgnoreRawPorts != nil && s.opts.IgnoreRawPorts[pkt.DstPort] {
+				continue
+			}
+			if !s.rawFilter.Match(pkt.DstPort) {
+				continue
+			}
+		} else if strings.TrimSpace(s.opts.RawPortFilter) != "" {
 			continue
 		}
 		// For TCP, focus on connection initiation (SYN without ACK) to avoid ACK spam.
@@ -422,8 +431,11 @@ func (s *Service) runRawLoop(stopCh <-chan struct{}) {
 
 		s.rawMatched.Add(1)
 		detail := fmt.Sprintf("Flags: %s", pkt.TCPFlags)
-		if pkt.Proto == "UDP" {
+		switch pkt.Proto {
+		case "UDP":
 			detail = fmt.Sprintf("UDP %d bytes", pkt.PayloadLen)
+		case "ICMP":
+			detail = "ICMP Echo Request (ping)"
 		}
 		s.recordDetection(pkt.SrcIP.String(), pkt.DstIP.String(), pkt.DstPort, pkt.Proto, "Raw", "", detail)
 	}
@@ -525,6 +537,16 @@ func (s *Service) handleProbeConn(conn net.Conn, port uint16) {
 		n = 0
 	}
 	peek := PeekTCPPayload(buf[:n])
+	if s.isRespondHTTP() && (peek.Proto == "HTTP" || peek.Proto == "HTTP/CWMP") &&
+		(strings.HasPrefix(peek.Detail, "GET ") || strings.HasPrefix(peek.Detail, "HEAD ")) {
+		if strings.Contains(peek.HTTPPath, "204") {
+			_, _ = io.WriteString(conn, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+			peek.Detail += " [replied 204]"
+		} else {
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+			peek.Detail += " [replied 200]"
+		}
+	}
 	srcIP := hostPart(conn.RemoteAddr())
 	dstIP := hostPart(conn.LocalAddr())
 	s.recordDetection(srcIP, dstIP, port, peek.Proto, "Probe", peek.HTTPPath, peek.Detail)
@@ -533,8 +555,9 @@ func (s *Service) handleProbeConn(conn net.Conn, port uint16) {
 func (s *Service) recordDetection(srcIP, dstIP string, port uint16, proto, source, httpPath, detail string) {
 	now := time.Now()
 	baseProto := "TCP"
-	if proto == "UDP" {
-		baseProto = "UDP"
+	switch proto {
+	case "UDP", "ICMP":
+		baseProto = proto
 	}
 	key := fmt.Sprintf("%s|%s|%d|%s", srcIP, dstIP, port, baseProto)
 
@@ -610,6 +633,28 @@ func (s *Service) addVerboseLocked(msg string) {
 		s.verboseLogs = s.verboseLogs[:len(s.verboseLogs)-drop]
 	}
 	s.verboseLogs = append(s.verboseLogs, line)
+}
+
+// SetRespondHTTPCheck toggles HTTP 200/204 connectivity-check replies on TCP Probe listeners.
+func (s *Service) SetRespondHTTPCheck(v bool) {
+	s.mu.Lock()
+	prev := s.respondHTTP
+	s.respondHTTP = v
+	if prev != v {
+		state := "disabled"
+		if v {
+			state = "enabled (200/204 on GET/HEAD)"
+		}
+		s.addVerboseLocked("HTTP connectivity check responder " + state)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) isRespondHTTP() bool {
+	s.mu.RLock()
+	v := s.respondHTTP
+	s.mu.RUnlock()
+	return v
 }
 
 func (s *Service) isOnlySubnet() bool {

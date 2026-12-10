@@ -78,6 +78,18 @@ func TestParseIPv4Packet(t *testing.T) {
 	if !ok || uinfo.Proto != "UDP" || uinfo.DstPort != 5683 {
 		t.Fatalf("unexpected UDP packet parse: %+v ok=%v", uinfo, ok)
 	}
+
+	// ICMP Echo Request packet
+	ipkt := make([]byte, 28)
+	ipkt[0] = 0x45
+	ipkt[9] = 1
+	copy(ipkt[12:16], []byte{192, 168, 77, 100})
+	copy(ipkt[16:20], []byte{8, 8, 8, 8})
+	ipkt[20] = 8 // Echo Request
+	iinfo, ok := ParseIPv4Packet(ipkt)
+	if !ok || iinfo.Proto != "ICMP" || iinfo.DstIP.String() != "8.8.8.8" || iinfo.TCPFlags != "Echo Request" {
+		t.Fatalf("unexpected ICMP packet parse: %+v ok=%v", iinfo, ok)
+	}
 }
 
 func buildTestTLSClientHello(serverName string) []byte {
@@ -267,5 +279,66 @@ func TestFormatPortSpecAndSubnetFilter(t *testing.T) {
 		if isAllowedBySubnet(netip.MustParseAddr(tc[0]), netip.MustParseAddr(tc[1]), pfx) {
 			t.Fatalf("expected %s -> %s blocked by %s filter", tc[0], tc[1], pfx)
 		}
+	}
+}
+
+func TestProbeHTTPCheckResponderOnLoopback(t *testing.T) {
+	var freePort int
+	for cand := 16700; cand < 16900; cand++ {
+		ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cand))
+		if err == nil {
+			_ = ln.Close()
+			freePort = cand
+			break
+		}
+	}
+	if freePort == 0 {
+		t.Fatal("could not find free loopback port")
+	}
+
+	svc := NewService(Options{
+		BindIP:           netip.MustParseAddr("127.0.0.1"),
+		EnableRaw:        false,
+		EnableProbe:      true,
+		ProbePortSpec:    fmt.Sprintf("%d", freePort),
+		RespondHTTPCheck: true,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop(context.Background())
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if svc.Progress().ProbeBound == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	c1, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", freePort), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c1.Write([]byte("GET / HTTP/1.1\r\nHost: foid.telemiles.co\r\n\r\n"))
+	buf1 := make([]byte, 256)
+	n1, _ := c1.Read(buf1)
+	_ = c1.Close()
+	if !strings.Contains(string(buf1[:n1]), "200 OK") {
+		t.Fatalf("expected 200 OK response, got %q", string(buf1[:n1]))
+	}
+
+	c2, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", freePort), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c2.Write([]byte("GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n"))
+	buf2 := make([]byte, 256)
+	n2, _ := c2.Read(buf2)
+	_ = c2.Close()
+	if !strings.Contains(string(buf2[:n2]), "204 No Content") {
+		t.Fatalf("expected 204 No Content response, got %q", string(buf2[:n2]))
 	}
 }

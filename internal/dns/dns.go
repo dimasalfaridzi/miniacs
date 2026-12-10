@@ -43,6 +43,8 @@ type Options struct {
 	DiagnosticMode bool
 	RefuseUnknown  bool
 	CatchAll       bool
+	ForwardEnabled bool
+	UpstreamServer string
 	Logger         *logging.Logger
 }
 
@@ -126,6 +128,14 @@ func (s *Service) QueryLog() []QueryLogEntry {
 func (s *Service) SetCatchAll(enabled bool) {
 	s.mu.Lock()
 	s.opts.CatchAll = enabled
+	s.mu.Unlock()
+}
+
+// SetForwarding enables or disables optional upstream forwarding for unknown queries.
+func (s *Service) SetForwarding(enabled bool, upstream string) {
+	s.mu.Lock()
+	s.opts.ForwardEnabled = enabled
+	s.opts.UpstreamServer = strings.TrimSpace(upstream)
 	s.mu.Unlock()
 }
 
@@ -253,6 +263,8 @@ func (s *Service) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	recs := s.records
 	refuse := s.opts.RefuseUnknown
 	catchAll := s.opts.CatchAll
+	forwardEnabled := s.opts.ForwardEnabled
+	upstream := strings.TrimSpace(s.opts.UpstreamServer)
 	catchAllIP := s.opts.ACSIP
 	if !catchAllIP.Is4() {
 		catchAllIP = s.opts.BindIP
@@ -261,7 +273,47 @@ func (s *Service) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	diag := s.opts.DiagnosticMode
 	s.mu.RUnlock()
 
-	resp, rcodeStr, ansSummary := BuildReplyWithCatchAll(r, recs, refuse, catchAll, catchAllIP, ttl)
+	var resp *dns.Msg
+	var rcodeStr, ansSummary string
+
+	// Precedence: Local Records -> Catch-All -> Optional Upstream Forwarding -> NXDOMAIN/REFUSED.
+	known := false
+	if len(r.Question) > 0 {
+		fqdn := strings.ToLower(dns.Fqdn(r.Question[0].Name))
+		_, known = recs[fqdn]
+	}
+	if !known && !catchAll && forwardEnabled && upstream != "" && len(r.Question) > 0 {
+		if !strings.Contains(upstream, ":") {
+			upstream += ":53"
+		}
+		cli := &dns.Client{Net: "udp", Timeout: 2 * time.Second}
+		fwdResp, _, err := cli.Exchange(r, upstream)
+		if err != nil {
+			resp = new(dns.Msg)
+			resp.SetRcode(r, dns.RcodeServerFailure)
+			rcodeStr = dns.RcodeToString[resp.Rcode]
+			ansSummary = "forward error"
+		} else {
+			resp = fwdResp
+			rcodeStr = dns.RcodeToString[resp.Rcode]
+			var ans []string
+			for _, rr := range resp.Answer {
+				if aRec, ok := rr.(*dns.A); ok {
+					ans = append(ans, aRec.A.String())
+				} else {
+					ans = append(ans, rr.Header().Name)
+				}
+			}
+			if len(ans) > 0 {
+				ansSummary = strings.Join(ans, ", ") + " (forwarded)"
+			} else {
+				ansSummary = "(forwarded empty)"
+			}
+		}
+	} else {
+		resp, rcodeStr, ansSummary = BuildReplyWithCatchAll(r, recs, refuse, catchAll, catchAllIP, ttl)
+	}
+
 	if err := w.WriteMsg(resp); err != nil && s.opts.Logger != nil {
 		s.opts.Logger.Warn("Write DNS response error", "error", err)
 	}

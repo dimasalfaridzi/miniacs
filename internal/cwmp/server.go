@@ -196,10 +196,16 @@ func (s *Server) handleCWMP(w http.ResponseWriter, r *http.Request) {
 		expectedPath = "/"
 	}
 	if expectedPath != "/" && r.URL.Path != expectedPath {
+		if s.opts.HTTPLog != nil {
+			s.opts.HTTPLog.Info("HTTP request path mismatch", "remote", r.RemoteAddr, "method", r.Method, "path", r.URL.Path, "expected", expectedPath, "status", http.StatusNotFound)
+		}
 		http.NotFound(w, r)
 		return
 	}
 	if r.Method != http.MethodPost {
+		if s.opts.HTTPLog != nil {
+			s.opts.HTTPLog.Info("Non-POST HTTP request on ACS port", "remote", r.RemoteAddr, "method", r.Method, "path", r.URL.Path, "host", r.Host, "status", http.StatusMethodNotAllowed)
+		}
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return

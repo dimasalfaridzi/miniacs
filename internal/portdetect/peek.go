@@ -45,6 +45,18 @@ func ParseIPv4Packet(pkt []byte) (PacketInfo, bool) {
 	proto := pkt[9]
 	l4 := pkt[ihl:]
 	switch proto {
+	case 1: // ICMP
+		if len(l4) < 8 {
+			return PacketInfo{}, false
+		}
+		if l4[0] != 8 { // Echo Request only
+			return PacketInfo{}, false
+		}
+		info.Proto = "ICMP"
+		info.DstPort = 0
+		info.TCPFlags = "Echo Request"
+		info.PayloadLen = len(l4) - 8
+		return info, true
 	case 6: // TCP
 		if len(l4) < 20 {
 			return PacketInfo{}, false

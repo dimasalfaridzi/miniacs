@@ -155,3 +155,80 @@ func TestBuildReplyCatchAllAndServiceToggle(t *testing.T) {
 		t.Fatalf("unexpected catch-all AAAA reply: rcode=%s len=%d ans=%q", rcodeAAAA, len(respAAAA.Answer), ansAAAA)
 	}
 }
+
+func TestServiceForwardingWithLocalOverride(t *testing.T) {
+	// Mock upstream DNS server on 127.0.0.1
+	upPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upAddr := upPC.LocalAddr().String()
+	muxUp := mdns.NewServeMux()
+	muxUp.HandleFunc(".", func(w mdns.ResponseWriter, r *mdns.Msg) {
+		m := new(mdns.Msg)
+		m.SetReply(r)
+		if len(r.Question) > 0 && r.Question[0].Qtype == mdns.TypeA {
+			m.Answer = append(m.Answer, &mdns.A{
+				Hdr: mdns.RR_Header{Name: r.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 30},
+				A:   net.ParseIP("203.0.113.77"),
+			})
+		}
+		_ = w.WriteMsg(m)
+	})
+	upSrv := &mdns.Server{PacketConn: upPC, Handler: muxUp}
+	go func() { _ = upSrv.ActivateAndServe() }()
+	defer upSrv.Shutdown()
+
+	// Find dual port for MiniACS DNS service
+	var port int
+	for cand := 15860; cand < 16050; cand++ {
+		addr := fmt.Sprintf("127.0.0.1:%d", cand)
+		pc, e1 := net.ListenPacket("udp4", addr)
+		if e1 != nil {
+			continue
+		}
+		ln, e2 := net.Listen("tcp4", addr)
+		_ = pc.Close()
+		if e2 == nil {
+			_ = ln.Close()
+			port = cand
+			break
+		}
+	}
+	if port == 0 {
+		t.Fatal("failed to find free dual port")
+	}
+
+	svc := NewService(Options{
+		BindIP:         netip.MustParseAddr("127.0.0.1"),
+		Port:           port,
+		ACSHostname:    "acs.miniacs.lab",
+		ACSIP:          netip.MustParseAddr("192.168.77.1"),
+		ForwardEnabled: true,
+		UpstreamServer: upAddr,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop(context.Background())
+
+	c := &mdns.Client{Net: "udp", Timeout: 2 * time.Second}
+
+	// Local override wins even when forwarding is enabled
+	mLocal := new(mdns.Msg)
+	mLocal.SetQuestion("acs.miniacs.lab.", mdns.TypeA)
+	rLocal, _, err := c.Exchange(mLocal, svc.Status().Addr)
+	if err != nil || len(rLocal.Answer) != 1 || rLocal.Answer[0].(*mdns.A).A.String() != "192.168.77.1" {
+		t.Fatalf("local override failed: r=%+v err=%v", rLocal, err)
+	}
+
+	// Unknown query forwards to upstream mock
+	mFwd := new(mdns.Msg)
+	mFwd.SetQuestion("genieacs.remote.example.", mdns.TypeA)
+	rFwd, _, err := c.Exchange(mFwd, svc.Status().Addr)
+	if err != nil || len(rFwd.Answer) != 1 || rFwd.Answer[0].(*mdns.A).A.String() != "203.0.113.77" {
+		t.Fatalf("upstream forwarding failed: r=%+v err=%v", rFwd, err)
+	}
+}

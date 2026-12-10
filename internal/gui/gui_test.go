@@ -67,6 +67,7 @@ func TestMainUIMinSizeFitsSmallScreens(t *testing.T) {
 			{"network", newNetworkTab(w, ctrl).root},
 			{"dhcp", newDHCPTab(w, ctrl).root},
 			{"dns", newDNSTab(w, ctrl).root},
+			{"portdetect", newPortDetectTab(w, ctrl).root},
 			{"devices", newDevicesTab(w, ctrl).root},
 			{"provisioning", newProvisioningTab(w, ctrl).root},
 			{"inspector", newInspectorTab(a, w, ctrl).root},

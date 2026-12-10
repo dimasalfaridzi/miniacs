@@ -1,6 +1,9 @@
 package app
 
 import (
+	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -144,5 +147,89 @@ func TestAutoSummonDebounceAndDispatch(t *testing.T) {
 
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 debounced auto-summon hit, got %d (notice=%q)", got, ctrl.Snapshot().Notice)
+	}
+}
+
+func TestControllerPortDetectorLifecycleAndApply(t *testing.T) {
+	var basePort int
+	for cand := 16500; cand < 16700; cand++ {
+		ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cand))
+		if err == nil {
+			_ = ln.Close()
+			basePort = cand
+			break
+		}
+	}
+	if basePort == 0 {
+		t.Fatal("could not allocate loopback port")
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfg := config.Default()
+	cfg.Network.AdapterName = config.LoopbackAdapterName
+	cfg.PortDetect.EnableRaw = false
+	cfg.PortDetect.EnableProbe = true
+	cfg.PortDetect.ProbePorts = fmt.Sprintf("%d", basePort)
+
+	logMgr := logging.NewManager(logging.Options{Level: logging.LevelDebug})
+	defer logMgr.Close()
+
+	ctrl := NewController(cfgPath, cfg, logMgr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := ctrl.StartPortDetector(ctx); err != nil {
+		t.Fatalf("StartPortDetector: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap := ctrl.Snapshot(); snap.PortDetectProgress.ProbeBound == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	ctrl.SetPortDetectVerbose(true)
+
+	conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", basePort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial detected port: %v", err)
+	}
+	_, _ = conn.Write([]byte("POST /tr069/custom HTTP/1.1\r\nHost: acs.test.local\r\n\r\n"))
+	_ = conn.Close()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(ctrl.Snapshot().PortDetections) >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	snap := ctrl.Snapshot()
+	if len(snap.PortDetections) != 1 || snap.PortDetections[0].Port != uint16(basePort) {
+		t.Fatalf("expected detected port %d, got %+v", basePort, snap.PortDetections)
+	}
+	if snap.PortDetections[0].HTTPPath != "/tr069/custom" || !snap.PortDetectProgress.Verbose {
+		t.Fatalf("unexpected detection detail/verbose: %+v %+v", snap.PortDetections[0], snap.PortDetectProgress)
+	}
+
+	if err := ctrl.ApplyDetectedACSPort(snap.PortDetections[0].Port, snap.PortDetections[0].HTTPPath+"?foo=1"); err != nil {
+		t.Fatalf("ApplyDetectedACSPort: %v", err)
+	}
+	if updated := ctrl.Config(); updated.ACS.Port != basePort || updated.ACS.Path != "/tr069/custom" {
+		t.Fatalf("ACS config not updated: port=%d path=%q", updated.ACS.Port, updated.ACS.Path)
+	}
+
+	if err := ctrl.StopPortDetector(context.Background()); err != nil {
+		t.Fatalf("StopPortDetector: %v", err)
+	}
+	// Detections retained after stop for operator inspection
+	if after := ctrl.Snapshot(); after.PortDetectProgress.Running || len(after.PortDetections) != 1 {
+		t.Fatalf("expected stopped progress with retained detections, got running=%v count=%d",
+			after.PortDetectProgress.Running, len(after.PortDetections))
+	}
+	ctrl.ClearPortDetections()
+	if len(ctrl.Snapshot().PortDetections) != 0 {
+		t.Fatal("expected ClearPortDetections to empty results")
 	}
 }

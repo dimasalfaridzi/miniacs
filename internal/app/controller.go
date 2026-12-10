@@ -18,6 +18,7 @@ import (
 	"miniacs/internal/dns"
 	"miniacs/internal/logging"
 	"miniacs/internal/network"
+	"miniacs/internal/portdetect"
 	"miniacs/internal/provision"
 	"miniacs/internal/queue"
 	"miniacs/internal/security"
@@ -25,25 +26,28 @@ import (
 
 // DashboardSnapshot holds thread-safe state snapshots rendered by the GUI ticker.
 type DashboardSnapshot struct {
-	Mode            config.OperatingMode
-	RevealSensitive bool
-	Elevated        bool
-	Config          config.Config
-	Adapters        []network.Adapter
-	Isolation       network.IsolationReport
-	DHCPStatus      dhcp.StatusSnapshot
-	DNSStatus       dhcp.StatusSnapshot
-	ACSStatus       dhcp.StatusSnapshot
-	ActiveSessions  int
-	Leases          []dhcp.Lease
-	DNSQueries      []dns.QueryLogEntry
-	Devices         []device.Device
-	Tasks           []queue.Task
-	History         []provision.HistoryEntry
-	Inspector       []cwmp.InspectorEntry
-	PendingRecovery *network.RecoveryState
-	Notice          string
-	NoticeTime      time.Time
+	Mode               config.OperatingMode
+	RevealSensitive    bool
+	Elevated           bool
+	Config             config.Config
+	Adapters           []network.Adapter
+	Isolation          network.IsolationReport
+	DHCPStatus         dhcp.StatusSnapshot
+	DNSStatus          dhcp.StatusSnapshot
+	ACSStatus          dhcp.StatusSnapshot
+	PortDetectProgress portdetect.ProgressSnapshot
+	PortDetections     []portdetect.DetectedEntry
+	PortDetectLogs     []string
+	ActiveSessions     int
+	Leases             []dhcp.Lease
+	DNSQueries         []dns.QueryLogEntry
+	Devices            []device.Device
+	Tasks              []queue.Task
+	History            []provision.HistoryEntry
+	Inspector          []cwmp.InspectorEntry
+	PendingRecovery    *network.RecoveryState
+	Notice             string
+	NoticeTime         time.Time
 }
 
 // Controller orchestrates MiniACS configuration, isolated network services, CWMP sessions,
@@ -68,6 +72,7 @@ type Controller struct {
 	provLog         *logging.Logger
 	queueLog        *logging.Logger
 	secLog          *logging.Logger
+	detectLog       *logging.Logger
 	configurator    *network.Configurator
 	adapters        []network.Adapter
 	registry        *device.Registry
@@ -80,6 +85,7 @@ type Controller struct {
 	dhcpSvc *dhcp.Service
 	dnsSvc  *dns.Service
 	acsSvc  *cwmp.Server
+	portSvc *portdetect.Service
 }
 
 // NewController initializes the application controller with loaded config and services.
@@ -100,6 +106,7 @@ func NewController(cfgPath string, cfg config.Config, logMgr *logging.Manager) *
 		provLog:      logMgr.For(logging.ModPROVISION),
 		queueLog:     logMgr.For(logging.ModQUEUE),
 		secLog:       logMgr.For(logging.ModSECURITY),
+		detectLog:    logMgr.For(logging.ModDETECT),
 		configurator: network.NewConfigurator(),
 		registry:     device.NewRegistry(),
 		queue:        queue.NewQueue(),
@@ -408,6 +415,7 @@ func (c *Controller) SaveConfig(cfg config.Config) error {
 	c.logMgr.SetFileLogging(cfg.Logging.FileLogging, cfg.Logging.LogDir)
 
 	if dnsSvc != nil {
+		dnsSvc.SetCatchAll(cfg.DNS.CatchAll)
 		if acsIP, err := netip.ParseAddr(cfg.EffectiveBindIP()); err == nil {
 			dnsSvc.UpdateRecords(cfg.DNS.ACSHostname, acsIP, cfg.DNS.DefaultTTL, toDNSRecords(cfg.DNS.Records))
 		}
@@ -547,6 +555,7 @@ func (c *Controller) StartServices(ctx context.Context) error {
 			Records:        toDNSRecords(cfg.DNS.Records),
 			DiagnosticMode: cfg.DNS.DiagnosticMode,
 			RefuseUnknown:  cfg.DNS.RefuseUnknown,
+			CatchAll:       cfg.DNS.CatchAll,
 			Logger:         c.dnsLog,
 		})
 		if err := dnsSvc.Start(ctx); err != nil {
@@ -597,6 +606,12 @@ func (c *Controller) StartServices(ctx context.Context) error {
 	c.dnsSvc = dnsSvc
 	c.dhcpSvc = dhcpSvc
 	c.mu.Unlock()
+
+	if cfg.PortDetect.AutoStart {
+		if err := c.StartPortDetector(ctx); err != nil {
+			c.detectLog.Warn("Port detector auto-start failed", "error", err)
+		}
+	}
 	return nil
 }
 
@@ -619,6 +634,9 @@ func (c *Controller) StopServices(ctx context.Context) error {
 }
 
 func (c *Controller) stopNetworkServicesLocked(ctx context.Context) {
+	if c.portSvc != nil {
+		_ = c.portSvc.Stop(ctx)
+	}
 	if c.dhcpSvc != nil {
 		_ = c.dhcpSvc.Stop(ctx)
 		c.dhcpSvc = nil
@@ -631,6 +649,141 @@ func (c *Controller) stopNetworkServicesLocked(ctx context.Context) {
 		_ = c.acsSvc.Stop(ctx)
 		c.acsSvc = nil
 	}
+}
+
+// StartPortDetector starts the passive raw socket sniffer and/or TCP port-range probes
+// bound strictly to MiniACS's effective bind IP.
+func (c *Controller) StartPortDetector(ctx context.Context) error {
+	c.mu.RLock()
+	existing := c.portSvc
+	c.mu.RUnlock()
+	if existing != nil && existing.Progress().Running {
+		return errors.New("port detector is already running")
+	}
+
+	cfg := c.Config()
+	bindIP, err := netip.ParseAddr(cfg.EffectiveBindIP())
+	if err != nil || !bindIP.Is4() {
+		return fmt.Errorf("invalid bind IP %q for port detector", cfg.EffectiveBindIP())
+	}
+
+	skipProbe := make(map[uint16]bool)
+	if cfg.ACS.Enabled && cfg.ACS.Port > 0 && cfg.ACS.Port <= 65535 {
+		skipProbe[uint16(cfg.ACS.Port)] = true
+	}
+	if cfg.DNS.Enabled && cfg.DNS.Port > 0 && cfg.DNS.Port <= 65535 {
+		skipProbe[uint16(cfg.DNS.Port)] = true
+	}
+	ignoreRaw := map[uint16]bool{67: true, 68: true}
+	if cfg.DNS.Enabled && cfg.DNS.Port > 0 && cfg.DNS.Port <= 65535 {
+		ignoreRaw[uint16(cfg.DNS.Port)] = true
+	}
+
+	svc := portdetect.NewService(portdetect.Options{
+		BindIP:         bindIP,
+		SkipProbePorts: skipProbe,
+		IgnoreRawPorts: ignoreRaw,
+		EnableRaw:      cfg.PortDetect.EnableRaw,
+		RawPortFilter:  cfg.PortDetect.RawPortFilter,
+		EnableProbe:    cfg.PortDetect.EnableProbe,
+		ProbePortSpec:  cfg.PortDetect.ProbePorts,
+		Verbose:        cfg.PortDetect.Verbose,
+		LookupRecentDNS: func(srcIP string, window time.Duration) string {
+			c.mu.RLock()
+			d := c.dnsSvc
+			c.mu.RUnlock()
+			if d == nil {
+				return ""
+			}
+			queries := d.QueryLog()
+			cutoff := time.Now().Add(-window)
+			for i := len(queries) - 1; i >= 0; i-- {
+				q := queries[i]
+				if q.Time.Before(cutoff) {
+					break
+				}
+				qHost := q.Source
+				if h, _, splitErr := net.SplitHostPort(qHost); splitErr == nil {
+					qHost = h
+				}
+				if qHost == srcIP && q.Name != "" {
+					return q.Name
+				}
+			}
+			return ""
+		},
+		Logger: c.detectLog,
+	})
+
+	if err := svc.Start(ctx); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.portSvc = svc
+	c.mu.Unlock()
+
+	p := svc.Progress()
+	c.Notify(fmt.Sprintf("Port Detector started on %s (Raw: %s | Probes: %d ports)", bindIP, p.RawState, p.ProbeTotal))
+	return nil
+}
+
+// StopPortDetector stops active port detection while retaining captured entries in memory.
+func (c *Controller) StopPortDetector(ctx context.Context) error {
+	c.mu.RLock()
+	svc := c.portSvc
+	c.mu.RUnlock()
+	if svc == nil {
+		return nil
+	}
+	err := svc.Stop(ctx)
+	if err == nil {
+		c.Notify("Port Detector stopped (detected results retained).")
+	}
+	return err
+}
+
+// ClearPortDetections clears recorded port detections and verbose detector logs.
+func (c *Controller) ClearPortDetections() {
+	c.mu.RLock()
+	svc := c.portSvc
+	c.mu.RUnlock()
+	if svc != nil {
+		svc.Clear()
+	}
+	c.Notify("Cleared Port Detector results.")
+}
+
+// SetPortDetectVerbose updates verbose mode in config and on any running Port Detector.
+func (c *Controller) SetPortDetectVerbose(v bool) {
+	c.mu.RLock()
+	svc := c.portSvc
+	c.mu.RUnlock()
+	if svc != nil {
+		svc.SetVerbose(v)
+	}
+}
+
+// ApplyDetectedACSPort copies a detected destination port (and optional HTTP path) into ACS config.
+func (c *Controller) ApplyDetectedACSPort(port uint16, httpPath string) error {
+	if port == 0 {
+		return errors.New("detected port must be 1..65535")
+	}
+	cfg := c.Config()
+	cfg.ACS.Port = int(port)
+	cleanPath := strings.TrimSpace(httpPath)
+	if strings.HasPrefix(cleanPath, "/") {
+		if qIdx := strings.IndexByte(cleanPath, '?'); qIdx >= 0 {
+			cleanPath = cleanPath[:qIdx]
+		}
+		if cleanPath != "" {
+			cfg.ACS.Path = cleanPath
+		}
+	}
+	if err := c.SaveConfig(cfg); err != nil {
+		return err
+	}
+	c.Notify(fmt.Sprintf("Applied detected ACS port %d (path %s) — restart services on Dashboard to apply.", cfg.ACS.Port, cfg.ACS.Path))
+	return nil
 }
 
 // ServicesRunning reports whether any of DHCP, DNS, or ACS is currently running.
@@ -1086,6 +1239,7 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 	dhcpSvc := c.dhcpSvc
 	dnsSvc := c.dnsSvc
 	acsSvc := c.acsSvc
+	portSvc := c.portSvc
 	c.mu.RUnlock()
 
 	dhcpSt := dhcp.StatusSnapshot{Name: "DHCP", State: dhcp.StateStopped}
@@ -1104,30 +1258,47 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 	if acsSvc != nil {
 		acsSt = acsSvc.Status()
 	}
+	portProg := portdetect.ProgressSnapshot{
+		RawEnabled:   cfg.PortDetect.EnableRaw,
+		RawState:     "Stopped",
+		ProbeEnabled: cfg.PortDetect.EnableProbe,
+		ProbeState:   "Stopped",
+		Verbose:      cfg.PortDetect.Verbose,
+	}
+	var portDets []portdetect.DetectedEntry
+	var portLogs []string
+	if portSvc != nil {
+		portProg = portSvc.Progress()
+		portDets = portSvc.Detections()
+		portLogs = portSvc.VerboseLogs()
+	}
 
 	rec, _ := c.configurator.PendingRecovery()
 	iso := network.CheckIsolation(adapters, cfg.Network.AdapterName, cfg.Network.LocalIP, cfg.Network.SubnetMask, cfg.DHCP.Enabled, !cfg.Network.ConfigureAdapter)
 
 	return DashboardSnapshot{
-		Mode:            mode,
-		RevealSensitive: reveal,
-		Elevated:        security.IsElevated(),
-		Config:          cfg,
-		Adapters:        adapters,
-		Isolation:       iso,
-		DHCPStatus:      dhcpSt,
-		DNSStatus:       dnsSt,
-		ACSStatus:       acsSt,
-		ActiveSessions:  c.sessions.ActiveCount(),
-		Leases:          leases,
-		DNSQueries:      dnsQueries,
-		Devices:         c.registry.List(),
-		Tasks:           c.queue.List(),
-		History:         c.history.List(),
-		Inspector:       c.inspector.List(),
-		PendingRecovery: rec,
-		Notice:          notice,
-		NoticeTime:      noticeTime,
+		Mode:               mode,
+		RevealSensitive:    reveal,
+		Elevated:           security.IsElevated(),
+		Config:             cfg,
+		Adapters:           adapters,
+		Isolation:          iso,
+		DHCPStatus:         dhcpSt,
+		DNSStatus:          dnsSt,
+		ACSStatus:          acsSt,
+		PortDetectProgress: portProg,
+		PortDetections:     portDets,
+		PortDetectLogs:     portLogs,
+		ActiveSessions:     c.sessions.ActiveCount(),
+		Leases:             leases,
+		DNSQueries:         dnsQueries,
+		Devices:            c.registry.List(),
+		Tasks:              c.queue.List(),
+		History:            c.history.List(),
+		Inspector:          c.inspector.List(),
+		PendingRecovery:    rec,
+		Notice:             notice,
+		NoticeTime:         noticeTime,
 	}
 }
 

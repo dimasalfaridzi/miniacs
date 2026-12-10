@@ -137,3 +137,42 @@ func TestConnReqDPAPIRoundTripAndLegacyDefaults(t *testing.T) {
 		t.Fatal("NormalizeUIScale clamp failed")
 	}
 }
+
+func TestPortDetectAndCatchAllDNSValidationAndRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+
+	cfg := Default()
+	cfg.DNS.CatchAll = true
+	cfg.PortDetect.ProbePorts = "7547, 8000-8010"
+	cfg.PortDetect.RawPortFilter = "7000-9000"
+	cfg.PortDetect.Verbose = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid config, got %v", err)
+	}
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !loaded.DNS.CatchAll || !loaded.PortDetect.Verbose || loaded.PortDetect.RawPortFilter != "7000-9000" {
+		t.Fatalf("round-trip mismatch: dns=%+v portdetect=%+v", loaded.DNS, loaded.PortDetect)
+	}
+
+	// Bad probe range
+	badRange := Default()
+	badRange.PortDetect.ProbePorts = "9000-8000"
+	if err := badRange.Validate(); err == nil {
+		t.Fatal("expected Validate error for reversed port range")
+	}
+
+	// Exceeding MaxProbeListeners when EnableProbe=true
+	tooMany := Default()
+	tooMany.PortDetect.EnableProbe = true
+	tooMany.PortDetect.ProbePorts = "1-3000"
+	if err := tooMany.Validate(); err == nil {
+		t.Fatal("expected Validate error when probe ports exceed MaxProbeListeners")
+	}
+}

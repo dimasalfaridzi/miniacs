@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"miniacs/internal/portdetect"
 	"miniacs/internal/security"
 )
 
@@ -26,16 +27,27 @@ const (
 
 const LoopbackAdapterName = "Loopback (test mode)"
 
+// PortDetectConfig configures client port discovery (raw all-ports sniffer and TCP range probes).
+type PortDetectConfig struct {
+	AutoStart     bool   `json:"auto_start"`
+	EnableRaw     bool   `json:"enable_raw"`
+	RawPortFilter string `json:"raw_port_filter"`
+	EnableProbe   bool   `json:"enable_probe"`
+	ProbePorts    string `json:"probe_ports"`
+	Verbose       bool   `json:"verbose"`
+}
+
 // Config holds persistent application configuration.
 type Config struct {
-	Network  NetworkConfig   `json:"network"`
-	DHCP     DHCPConfig      `json:"dhcp"`
-	DNS      DNSConfig       `json:"dns"`
-	ACS      ACSConfig       `json:"acs"`
-	Queue    QueueConfig     `json:"queue"`
-	GUI      GUIConfig       `json:"gui"`
-	Logging  LoggingConfig   `json:"logging"`
-	Profiles []ProfileConfig `json:"profiles"`
+	Network    NetworkConfig    `json:"network"`
+	DHCP       DHCPConfig       `json:"dhcp"`
+	DNS        DNSConfig        `json:"dns"`
+	PortDetect PortDetectConfig `json:"port_detect"`
+	ACS        ACSConfig        `json:"acs"`
+	Queue      QueueConfig      `json:"queue"`
+	GUI        GUIConfig        `json:"gui"`
+	Logging    LoggingConfig    `json:"logging"`
+	Profiles   []ProfileConfig  `json:"profiles"`
 }
 
 type NetworkConfig struct {
@@ -72,6 +84,7 @@ type DNSConfig struct {
 	DefaultTTL     uint32      `json:"default_ttl"`
 	DiagnosticMode bool        `json:"diagnostic_mode"`
 	RefuseUnknown  bool        `json:"refuse_unknown"`
+	CatchAll       bool        `json:"catch_all"`
 	Records        []DNSRecord `json:"records"`
 }
 
@@ -316,6 +329,14 @@ func Default() Config {
 			ACSHostname:    "acs.miniacs.lab",
 			DefaultTTL:     60,
 			DiagnosticMode: true,
+			CatchAll:       false,
+		},
+		PortDetect: PortDetectConfig{
+			AutoStart:   false,
+			EnableRaw:   true,
+			EnableProbe: true,
+			ProbePorts:  "80, 443, 7547, 8000-8010, 8080, 8081, 8443, 9090, 30005",
+			Verbose:     false,
 		},
 		ACS: ACSConfig{
 			Enabled:                  true,
@@ -522,6 +543,15 @@ func (c Config) Validate() error {
 		if _, err := parseIPv4(rec.IP); err != nil {
 			errs = append(errs, fmt.Sprintf("DNS record %d has invalid IPv4 %q", i+1, rec.IP))
 		}
+	}
+
+	if _, err := portdetect.ParsePortSpec(c.PortDetect.RawPortFilter); err != nil {
+		errs = append(errs, fmt.Sprintf("invalid port detector raw filter %q: %v", c.PortDetect.RawPortFilter, err))
+	}
+	if ports, err := portdetect.ParsePortSpec(c.PortDetect.ProbePorts); err != nil {
+		errs = append(errs, fmt.Sprintf("invalid probe ports/ranges %q: %v", c.PortDetect.ProbePorts, err))
+	} else if c.PortDetect.EnableProbe && len(ports) > portdetect.MaxProbeListeners {
+		errs = append(errs, fmt.Sprintf("probe port count %d exceeds maximum %d", len(ports), portdetect.MaxProbeListeners))
 	}
 
 	if c.ACS.Port < 1 || c.ACS.Port > 65535 {

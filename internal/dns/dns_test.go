@@ -122,3 +122,36 @@ func TestServiceUDPTCPOnLoopback(t *testing.T) {
 		t.Fatalf("expected at least 2 query log entries, got %d", len(svc.QueryLog()))
 	}
 }
+
+func TestBuildReplyCatchAllAndServiceToggle(t *testing.T) {
+	recs := map[string]RecordEntry{
+		"acs.miniacs.lab.": {
+			Hostname: "acs.miniacs.lab.",
+			IP:       netip.MustParseAddr("192.168.77.1"),
+			TTL:      60,
+		},
+	}
+
+	q := new(mdns.Msg)
+	q.SetQuestion("random.isp.example.", mdns.TypeA)
+
+	// Catch-all disabled -> NXDOMAIN
+	_, rcodeOff, _ := BuildReplyWithCatchAll(q, recs, false, false, netip.MustParseAddr("192.168.77.1"), 60)
+	if rcodeOff != "NXDOMAIN" {
+		t.Fatalf("expected NXDOMAIN when catchAll=false, got %s", rcodeOff)
+	}
+
+	// Catch-all enabled -> NOERROR with catch-all IP
+	respOn, rcodeOn, ansOn := BuildReplyWithCatchAll(q, recs, false, true, netip.MustParseAddr("192.168.77.1"), 45)
+	if rcodeOn != "NOERROR" || len(respOn.Answer) != 1 || ansOn != "192.168.77.1 (catch-all)" {
+		t.Fatalf("unexpected catch-all A reply: rcode=%s len=%d ans=%q", rcodeOn, len(respOn.Answer), ansOn)
+	}
+
+	// Non-A query with catch-all enabled -> NOERROR nodata
+	qAAAA := new(mdns.Msg)
+	qAAAA.SetQuestion("random.isp.example.", mdns.TypeAAAA)
+	respAAAA, rcodeAAAA, ansAAAA := BuildReplyWithCatchAll(qAAAA, recs, false, true, netip.MustParseAddr("192.168.77.1"), 45)
+	if rcodeAAAA != "NOERROR" || len(respAAAA.Answer) != 0 || ansAAAA != "(nodata)" {
+		t.Fatalf("unexpected catch-all AAAA reply: rcode=%s len=%d ans=%q", rcodeAAAA, len(respAAAA.Answer), ansAAAA)
+	}
+}

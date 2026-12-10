@@ -42,6 +42,7 @@ type Options struct {
 	Records        []RecordEntry
 	DiagnosticMode bool
 	RefuseUnknown  bool
+	CatchAll       bool
 	Logger         *logging.Logger
 }
 
@@ -119,6 +120,13 @@ func (s *Service) QueryLog() []QueryLogEntry {
 	out := make([]QueryLogEntry, len(s.logs))
 	copy(out, s.logs)
 	return out
+}
+
+// SetCatchAll enables or disables wildcard/catch-all resolution for unknown A queries.
+func (s *Service) SetCatchAll(enabled bool) {
+	s.mu.Lock()
+	s.opts.CatchAll = enabled
+	s.mu.Unlock()
 }
 
 // ClearQueryLog clears the DNS query log buffer.
@@ -244,10 +252,16 @@ func (s *Service) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	s.mu.RLock()
 	recs := s.records
 	refuse := s.opts.RefuseUnknown
+	catchAll := s.opts.CatchAll
+	catchAllIP := s.opts.ACSIP
+	if !catchAllIP.Is4() {
+		catchAllIP = s.opts.BindIP
+	}
+	ttl := s.opts.DefaultTTL
 	diag := s.opts.DiagnosticMode
 	s.mu.RUnlock()
 
-	resp, rcodeStr, ansSummary := BuildReply(r, recs, refuse)
+	resp, rcodeStr, ansSummary := BuildReplyWithCatchAll(r, recs, refuse, catchAll, catchAllIP, ttl)
 	if err := w.WriteMsg(resp); err != nil && s.opts.Logger != nil {
 		s.opts.Logger.Warn("Write DNS response error", "error", err)
 	}
@@ -293,6 +307,12 @@ func (s *Service) appendQueryLog(e QueryLogEntry) {
 
 // BuildReply constructs an authoritative, non-recursive DNS response for req.
 func BuildReply(req *dns.Msg, records map[string]RecordEntry, refuseUnknown bool) (*dns.Msg, string, string) {
+	return BuildReplyWithCatchAll(req, records, refuseUnknown, false, netip.Addr{}, 60)
+}
+
+// BuildReplyWithCatchAll constructs an authoritative DNS response, optionally resolving unknown
+// A/ANY queries to catchAllIP when catchAll is enabled for diagnostic port discovery.
+func BuildReplyWithCatchAll(req *dns.Msg, records map[string]RecordEntry, refuseUnknown, catchAll bool, catchAllIP netip.Addr, catchAllTTL uint32) (*dns.Msg, string, string) {
 	resp := new(dns.Msg)
 	resp.SetReply(req)
 	resp.Authoritative = true
@@ -307,6 +327,26 @@ func BuildReply(req *dns.Msg, records map[string]RecordEntry, refuseUnknown bool
 	fqdn := strings.ToLower(dns.Fqdn(q.Name))
 	rec, known := records[fqdn]
 	if !known {
+		if catchAll && catchAllIP.Is4() {
+			if catchAllTTL == 0 {
+				catchAllTTL = 60
+			}
+			resp.Rcode = dns.RcodeSuccess
+			if q.Qtype == dns.TypeA || q.Qtype == dns.TypeANY {
+				rr := &dns.A{
+					Hdr: dns.RR_Header{
+						Name:   q.Name,
+						Rrtype: dns.TypeA,
+						Class:  dns.ClassINET,
+						Ttl:    catchAllTTL,
+					},
+					A: net.IP(catchAllIP.AsSlice()),
+				}
+				resp.Answer = append(resp.Answer, rr)
+				return resp, dns.RcodeToString[resp.Rcode], catchAllIP.String() + " (catch-all)"
+			}
+			return resp, dns.RcodeToString[resp.Rcode], "(nodata)"
+		}
 		if refuseUnknown {
 			resp.Rcode = dns.RcodeRefused
 		} else {

@@ -72,7 +72,16 @@ func TestBuildNTPReplyAndLoopbackServer(t *testing.T) {
 	if rb[0]&0x07 != 4 {
 		t.Fatalf("expected server mode 4, got %d", rb[0]&0x07)
 	}
-	running, _, replies, _ := srv.Status()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var running bool
+	var replies uint64
+	for time.Now().Before(deadline) {
+		running, _, replies, _ = srv.Status()
+		if running && replies >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if !running || replies < 1 {
 		t.Fatalf("unexpected NTP status: running=%v replies=%d", running, replies)
 	}

@@ -411,6 +411,111 @@ func (c *Configurator) RemoveLabNetFirewallRules() error {
 	return c.saveRecovery(st)
 }
 
+var uspFirewallRuleNames = []string{
+	"MiniACS-Temp-USP-WS",
+	"MiniACS-Temp-USP-MQTT",
+	"MiniACS-Temp-USP-STOMP",
+}
+
+// AddUSPFirewallRules adds narrowly scoped inbound TCP firewall rules for active USP MTP listeners.
+func (c *Configurator) AddUSPFirewallRules(localIP, mask string, wsPort, mqttPort, stompPort int) error {
+	if !c.isElevated() {
+		return ErrNeedAdmin
+	}
+	ip, err := netip.ParseAddr(localIP)
+	if err != nil {
+		return fmt.Errorf("invalid local IP: %w", err)
+	}
+	plen, ok := config.ParseSubnetMask(mask)
+	if !ok {
+		return fmt.Errorf("invalid subnet mask %q", mask)
+	}
+	subnet := netip.PrefixFrom(ip, plen).Masked().String()
+
+	type ruleSpec struct {
+		name string
+		port int
+	}
+	var specs []ruleSpec
+	if wsPort > 0 && wsPort <= 65535 {
+		specs = append(specs, ruleSpec{name: "MiniACS-Temp-USP-WS", port: wsPort})
+	}
+	if mqttPort > 0 && mqttPort <= 65535 {
+		specs = append(specs, ruleSpec{name: "MiniACS-Temp-USP-MQTT", port: mqttPort})
+	}
+	if stompPort > 0 && stompPort <= 65535 {
+		specs = append(specs, ruleSpec{name: "MiniACS-Temp-USP-STOMP", port: stompPort})
+	}
+	if len(specs) == 0 {
+		return nil
+	}
+
+	st, err := c.PendingRecovery()
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		st = &RecoveryState{
+			Timestamp: time.Now().UTC(),
+			PID:       os.Getpid(),
+		}
+	}
+
+	for _, sp := range specs {
+		_, _ = c.Runner.Run("netsh", "advfirewall", "firewall", "delete", "rule", "name="+sp.name)
+		out, err := c.Runner.Run("netsh", "advfirewall", "firewall", "add", "rule",
+			"name="+sp.name,
+			"dir=in",
+			"action=allow",
+			"protocol=TCP",
+			"localport="+strconv.Itoa(sp.port),
+			"localip="+localIP,
+			"remoteip="+subnet,
+		)
+		if err != nil {
+			_ = c.RemoveUSPFirewallRules()
+			return fmt.Errorf("add firewall rule %s failed (%s): %w", sp.name, out, err)
+		}
+		if !containsStr(st.FirewallRules, sp.name) {
+			st.FirewallRules = append(st.FirewallRules, sp.name)
+		}
+	}
+	return c.saveRecovery(st)
+}
+
+// RemoveUSPFirewallRules deletes temporary USP MTP firewall rules and updates recovery.json.
+func (c *Configurator) RemoveUSPFirewallRules() error {
+	if !c.isElevated() {
+		return nil
+	}
+	for _, n := range uspFirewallRuleNames {
+		_, _ = c.Runner.Run("netsh", "advfirewall", "firewall", "delete", "rule", "name="+n)
+	}
+	st, err := c.PendingRecovery()
+	if err != nil || st == nil {
+		return nil
+	}
+	dropSet := map[string]bool{
+		"MiniACS-Temp-USP-WS":    true,
+		"MiniACS-Temp-USP-MQTT":  true,
+		"MiniACS-Temp-USP-STOMP": true,
+	}
+	kept := make([]string, 0, len(st.FirewallRules))
+	for _, r := range st.FirewallRules {
+		if !dropSet[r] {
+			kept = append(kept, r)
+		}
+	}
+	st.FirewallRules = kept
+	if st.AdapterName == "" && len(st.FirewallRules) == 0 {
+		if c.RecoveryPath != "" {
+			_ = os.Remove(c.RecoveryPath)
+		}
+		return nil
+	}
+	return c.saveRecovery(st)
+}
+
 // RemoveFirewallRules deletes the named temporary MiniACS firewall rules.
 func (c *Configurator) RemoveFirewallRules(names []string) error {
 	if len(names) == 0 {

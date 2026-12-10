@@ -134,6 +134,7 @@ func BuildMainUI(a fyne.App, w fyne.Window, ctrl *app.Controller, th *compactThe
 	dnsTab := newDNSTab(w, ctrl)
 	portTab := newPortDetectTab(w, ctrl)
 	labnetTab := newLabNetTab(w, ctrl)
+	uspTab := newUSPTab(w, ctrl)
 	devTab := newDevicesTab(w, ctrl)
 	provTab := newProvisioningTab(w, ctrl)
 	inspTab := newInspectorTab(a, w, ctrl)
@@ -147,15 +148,16 @@ func BuildMainUI(a fyne.App, w fyne.Window, ctrl *app.Controller, th *compactThe
 		container.NewTabItem("DNS", dnsTab.root),
 		container.NewTabItem("Port Detector", portTab.root),
 		container.NewTabItem("WAN & Proxy", labnetTab.root),
+		container.NewTabItem("USP (TR-369)", uspTab.root),
 		container.NewTabItem("Devices", devTab.root),
 		container.NewTabItem("Provisioning", provTab.root),
-		container.NewTabItem("CWMP Inspector", inspTab.root),
+		container.NewTabItem("Inspector", inspTab.root),
 		container.NewTabItem("Logs", logsTab.root),
 		container.NewTabItem("Settings", setTab.root),
 	)
 	tabs.SetTabLocation(container.TabLocationLeading)
 
-	pages := []refreshable{dashTab, netTab, dhcpTab, dnsTab, portTab, labnetTab, devTab, provTab, inspTab, logsTab, setTab}
+	pages := []refreshable{dashTab, netTab, dhcpTab, dnsTab, portTab, labnetTab, uspTab, devTab, provTab, inspTab, logsTab, setTab}
 
 	applySnap := func(snap app.DashboardSnapshot) {
 		if snap.Mode == config.ModeProvisioning {
@@ -188,7 +190,11 @@ func BuildMainUI(a fyne.App, w fyne.Window, ctrl *app.Controller, th *compactThe
 		if snap.Mode == config.ModeProvisioning {
 			modeLbl = "PROVISIONING"
 		}
-		statusLeft.SetText(fmt.Sprintf("%s | ACS: %s | Devices: %d", modeLbl, formatSvcStatus(snap.ACSStatus), len(snap.Devices)))
+		uspText := "Stopped"
+		if snap.USPStatus.Running {
+			uspText = fmt.Sprintf("Running (%d)", len(snap.USPStatus.Agents))
+		}
+		statusLeft.SetText(fmt.Sprintf("%s | ACS: %s | USP: %s | Devices: %d", modeLbl, formatSvcStatus(snap.ACSStatus), uspText, len(snap.Devices)))
 		if snap.Notice != "" && !snap.NoticeTime.IsZero() {
 			statusRight.SetText(fmt.Sprintf("[%s] %s", snap.NoticeTime.Format("15:04:05"), snap.Notice))
 		}

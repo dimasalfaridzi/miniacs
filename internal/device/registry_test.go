@@ -98,3 +98,44 @@ func TestRegistryWriteOnlyPasswordAndSetRawParam(t *testing.T) {
 		t.Fatalf("expected empty readback NOT to clobber known raw secret, got %q", got.DisplayValue(true))
 	}
 }
+
+func TestRegistryUSPAgentUpsertAndCommands(t *testing.T) {
+	reg := NewRegistry()
+	now := time.Now()
+	dev, isNew := reg.UpsertUSPAgent(USPAgentInfo{
+		EndpointID:   "os::10E840-USP001",
+		Protocol:     ProtoUSPWS,
+		USPVersion:   "1.3",
+		MTPDetails:   "192.168.77.120:51234",
+		Online:       true,
+		IPAddress:    "192.168.77.120",
+		Manufacturer: "BroadbandForum",
+		OUI:          "10E840",
+		ProductClass: "USP-GW",
+		SerialNumber: "USP001",
+		Events:       []string{"Boot!"},
+		Commands:     []string{"Device.Reboot()", "Device.FactoryReset()"},
+		Params: []ParamUpdate{
+			{Name: "Device.DeviceInfo.SoftwareVersion", Value: "8.1.0", Type: "string"},
+			{Name: "Device.LocalAgent.Password", Value: "usp-pw-123", Type: "string"},
+		},
+		Now: now,
+	})
+	if !isNew || dev.Protocol != ProtoUSPWS || !dev.Online || dev.DataModel != ModelTR181 {
+		t.Fatalf("unexpected USP device: %+v", dev)
+	}
+	if len(dev.SupportedCommands) != 2 {
+		t.Fatalf("expected 2 commands, got %v", dev.SupportedCommands)
+	}
+	if dev.Params["Device.LocalAgent.Password"].DisplayValue(false) != security.RedactedPlaceholder {
+		t.Fatalf("expected redacted USP password")
+	}
+	if dev.Params["Device.LocalAgent.Password"].DisplayValue(true) != "usp-pw-123" {
+		t.Fatalf("expected raw USP password when revealed")
+	}
+	reg.SetUSPOnline(dev.Key, false, "disconnected")
+	after, _ := reg.Get(dev.Key)
+	if after.Online || after.MTPDetails != "disconnected" {
+		t.Fatalf("expected offline state after SetUSPOnline(false), got %+v", after)
+	}
+}

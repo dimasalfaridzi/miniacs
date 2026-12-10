@@ -34,6 +34,8 @@ const (
 	KindFactoryReset       TaskKind = "FactoryReset"
 	KindDownload           TaskKind = "Download"
 	KindProvisionProfile   TaskKind = "ProvisionProfile"
+	KindUSPOperate         TaskKind = "USPOperate"
+	KindTR469Check         TaskKind = "TR469Check"
 )
 
 // SetParamItem describes a single parameter write for KindSetParameterValues tasks.
@@ -76,6 +78,8 @@ type Task struct {
 	SetParams           []SetParamItem
 	Download            *DownloadSpec
 	Profile             *config.ProfileConfig
+	Command             string
+	CommandArgs         map[string]string
 	CreatedAt           time.Time
 	ExpiresAt           time.Time
 	UpdatedAt           time.Time
@@ -387,6 +391,12 @@ func cloneTask(t *Task) Task {
 	if t.Profile != nil {
 		p := *t.Profile
 		cp.Profile = &p
+	}
+	if len(t.CommandArgs) > 0 {
+		cp.CommandArgs = make(map[string]string, len(t.CommandArgs))
+		for k, v := range t.CommandArgs {
+			cp.CommandArgs[k] = v
+		}
 	}
 	return cp
 }

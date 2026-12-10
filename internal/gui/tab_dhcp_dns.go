@@ -29,6 +29,10 @@ type dhcpTab struct {
 	chkRouter    *widget.Check
 	chkOpt43     *widget.Check
 	chkOpt43All  *widget.Check
+	chkOpt125    *widget.Check
+	chkOpt125All *widget.Check
+	uspMTPSel    *widget.Select
+	uspProvEntry *widget.Entry
 	chkDirBcast  *widget.Check
 	leases       []dhcp.Lease
 	leaseTable   *widget.Table
@@ -47,6 +51,10 @@ func newDHCPTab(w fyne.Window, ctrl *app.Controller) *dhcpTab {
 		chkRouter:    widget.NewCheck("Advertise MiniACS IP as default router (Opt 3)", nil),
 		chkOpt43:     widget.NewCheck("Advertise ACS URL via Option 43 (Opt 60 match)", nil),
 		chkOpt43All:  widget.NewCheck("Always send Option 43 regardless of Option 60", nil),
+		chkOpt125:    widget.NewCheck("Advertise USP (TR-369) Controller via Option 125 (Enterprise 3561)", nil),
+		chkOpt125All: widget.NewCheck("Always send Option 125 regardless of Option 124", nil),
+		uspMTPSel:    widget.NewSelect([]string{"ws", "mqtt", "stomp"}, nil),
+		uspProvEntry: widget.NewEntry(),
 		chkDirBcast:  widget.NewCheck("Use subnet directed broadcast (instead of 255.255.255.255)", nil),
 		dhcpLogEntry: widget.NewMultiLineEntry(),
 	}
@@ -60,6 +68,15 @@ func newDHCPTab(w fyne.Window, ctrl *app.Controller) *dhcpTab {
 	t.chkRouter.SetChecked(cfg.DHCP.AdvertiseRouter)
 	t.chkOpt43.SetChecked(cfg.DHCP.ACSDiscovery)
 	t.chkOpt43All.SetChecked(cfg.DHCP.ACSDiscoveryAlways)
+	t.chkOpt125.SetChecked(cfg.DHCP.USPDiscovery)
+	t.chkOpt125All.SetChecked(cfg.DHCP.USPDiscoveryAlways)
+	mtp := strings.ToLower(strings.TrimSpace(cfg.DHCP.USPDiscoveryMTP))
+	if mtp != "mqtt" && mtp != "stomp" {
+		mtp = "ws"
+	}
+	t.uspMTPSel.SetSelected(mtp)
+	t.uspProvEntry.SetText(cfg.DHCP.USPProvisioningCode)
+	t.uspProvEntry.SetPlaceHolder("Optional Sub-option 26 ProvisioningCode")
 	t.chkDirBcast.SetChecked(cfg.DHCP.UseDirectedBcast)
 
 	btnSave := widget.NewButton("Save DHCP Settings", func() {
@@ -77,6 +94,10 @@ func newDHCPTab(w fyne.Window, ctrl *app.Controller) *dhcpTab {
 		c.DHCP.AdvertiseRouter = t.chkRouter.Checked
 		c.DHCP.ACSDiscovery = t.chkOpt43.Checked
 		c.DHCP.ACSDiscoveryAlways = t.chkOpt43All.Checked
+		c.DHCP.USPDiscovery = t.chkOpt125.Checked
+		c.DHCP.USPDiscoveryAlways = t.chkOpt125All.Checked
+		c.DHCP.USPDiscoveryMTP = t.uspMTPSel.Selected
+		c.DHCP.USPProvisioningCode = strings.TrimSpace(t.uspProvEntry.Text)
 		c.DHCP.UseDirectedBcast = t.chkDirBcast.Checked
 		if err := ctrl.SaveConfig(c); err != nil {
 			dialog.ShowError(err, w)
@@ -110,6 +131,12 @@ func newDHCPTab(w fyne.Window, ctrl *app.Controller) *dhcpTab {
 		t.chkRouter,
 		t.chkOpt43,
 		t.chkOpt43All,
+		t.chkOpt125,
+		t.chkOpt125All,
+		kvGrid([][2]fyne.CanvasObject{
+			{widget.NewLabel("USP Option 125 MTP:"), t.uspMTPSel},
+			{widget.NewLabel("USP Prov. Code (Sub-opt 26):"), t.uspProvEntry},
+		}),
 		t.chkDirBcast,
 		toolbar(btnSave),
 	)
@@ -150,6 +177,7 @@ type dnsTab struct {
 	chkRefuse     *widget.Check
 	chkCatchAll   *widget.Check
 	chkForward    *widget.Check
+	chkUSPDNSSD   *widget.Check
 	upstreamEntry *widget.Entry
 
 	records    []config.DNSRecord
@@ -171,6 +199,7 @@ func newDNSTab(w fyne.Window, ctrl *app.Controller) *dnsTab {
 		chkRefuse:     widget.NewCheck("Return REFUSED instead of NXDOMAIN for unknown hosts", nil),
 		chkCatchAll:   widget.NewCheck("Catch-all DNS: resolve unknown A queries to MiniACS IP", nil),
 		chkForward:    widget.NewCheck("Forward unknown queries to upstream DNS (opt-in)", nil),
+		chkUSPDNSSD:   widget.NewCheck("Serve USP DNS-SD records (_usp-ctr-ws/mqtt/stomp._tcp)", nil),
 		upstreamEntry: widget.NewEntry(),
 		records:       append([]config.DNSRecord(nil), cfg.DNS.Records...),
 		recSel:        -1,
@@ -183,6 +212,7 @@ func newDNSTab(w fyne.Window, ctrl *app.Controller) *dnsTab {
 	t.chkRefuse.SetChecked(cfg.DNS.RefuseUnknown)
 	t.chkCatchAll.SetChecked(cfg.DNS.CatchAll)
 	t.chkForward.SetChecked(cfg.DNS.ForwardEnabled)
+	t.chkUSPDNSSD.SetChecked(cfg.DNS.USPDNSSDEnabled)
 	t.upstreamEntry.SetText(cfg.DNS.UpstreamServer)
 	t.upstreamEntry.SetPlaceHolder("1.1.1.1:53")
 
@@ -206,6 +236,7 @@ func newDNSTab(w fyne.Window, ctrl *app.Controller) *dnsTab {
 		c.DNS.RefuseUnknown = t.chkRefuse.Checked
 		c.DNS.CatchAll = t.chkCatchAll.Checked
 		c.DNS.ForwardEnabled = t.chkForward.Checked
+		c.DNS.USPDNSSDEnabled = t.chkUSPDNSSD.Checked
 		c.DNS.UpstreamServer = strings.TrimSpace(t.upstreamEntry.Text)
 		c.DNS.Records = append([]config.DNSRecord(nil), t.records...)
 		if err := ctrl.SaveConfig(c); err != nil {
@@ -280,6 +311,7 @@ func newDNSTab(w fyne.Window, ctrl *app.Controller) *dnsTab {
 		t.chkRefuse,
 		t.chkCatchAll,
 		t.chkForward,
+		t.chkUSPDNSSD,
 		toolbar(btnSave),
 	)
 

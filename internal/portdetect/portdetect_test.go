@@ -151,6 +151,28 @@ func TestPeekTCPPayload(t *testing.T) {
 	if resTLS.Proto != "TLS/HTTPS" || resTLS.Host != "acs-tls.isp.example" || !strings.Contains(resTLS.Detail, "acs-tls.isp.example") {
 		t.Fatalf("unexpected TLS SNI peek: %+v", resTLS)
 	}
+
+	wsUSP := []byte("GET /usp HTTP/1.1\r\nHost: acs.miniacs.lab:8088\r\nUpgrade: websocket\r\nSec-WebSocket-Protocol: v1.usp, v1.usp.bbf.org\r\n\r\n")
+	if resWS := PeekTCPPayload(wsUSP); resWS.Proto != "WebSocket/USP" || resWS.HTTPPath != "/usp" {
+		t.Fatalf("unexpected WebSocket/USP peek: %+v", resWS)
+	}
+
+	// MQTT 5.0 CONNECT (protocol="MQTT", level=5, flags=0x02, keepalive=30, props=0, client="os::agent1")
+	mqttPkt := []byte{
+		0x10, 21,
+		0x00, 0x04, 'M', 'Q', 'T', 'T',
+		0x05, 0x02, 0x00, 30,
+		0x00,
+		0x00, 10, 'o', 's', ':', ':', 'a', 'g', 'e', 'n', 't', '1',
+	}
+	if resMQ := PeekTCPPayload(mqttPkt); resMQ.Proto != "MQTT/USP" || !strings.Contains(resMQ.Detail, "MQTT 5.0 CONNECT") || !strings.Contains(resMQ.Detail, "os::agent1") {
+		t.Fatalf("unexpected MQTT peek: %+v", resMQ)
+	}
+
+	stompPkt := []byte("CONNECT\naccept-version:1.2\nhost:acs.miniacs.lab\nendpoint-id:os::usp\n\n\x00")
+	if resST := PeekTCPPayload(stompPkt); resST.Proto != "STOMP/USP" {
+		t.Fatalf("unexpected STOMP peek: %+v", resST)
+	}
 }
 
 func TestServiceProbeRangeAndProgressOnLoopback(t *testing.T) {

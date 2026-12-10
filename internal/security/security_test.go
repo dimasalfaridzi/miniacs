@@ -114,3 +114,30 @@ func TestDPAPIRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip mismatch: got %q, want %q", dec, plain)
 	}
 }
+
+func TestRedactJSON(t *testing.T) {
+	ClearSecrets()
+	t.Cleanup(ClearSecrets)
+	RegisterSecret("usp-reg-secret")
+
+	raw := `{
+		"version": "1.3",
+		"from_id": "os::10E840-SN1",
+		"params": {
+			"Device.ManagementServer.Password": "top-secret-pw",
+			"Device.WiFi.KeyPassphrase": "wifi-pass-value",
+			"Device.DeviceInfo.SoftwareVersion": "1.2.3",
+			"Note": "contains usp-reg-secret inside"
+		}
+	}`
+	out := string(RedactJSON([]byte(raw)))
+	if strings.Contains(out, "top-secret-pw") || strings.Contains(out, "wifi-pass-value") || strings.Contains(out, "usp-reg-secret") {
+		t.Fatalf("secret leaked in RedactJSON:\n%s", out)
+	}
+	if !strings.Contains(out, "1.2.3") {
+		t.Fatalf("non-sensitive field lost in RedactJSON:\n%s", out)
+	}
+	if strings.Count(out, RedactedPlaceholder) < 3 {
+		t.Fatalf("expected 3 redaction placeholders, got:\n%s", out)
+	}
+}

@@ -20,6 +20,8 @@ type inspectorTab struct {
 	ctrl *app.Controller
 
 	entries        []cwmp.InspectorEntry
+	filtered       []cwmp.InspectorEntry
+	protoFilter    *widget.Select
 	selected       int
 	table          *widget.Table
 	xmlView        *widget.Entry
@@ -37,16 +39,21 @@ func newInspectorTab(a fyne.App, w fyne.Window, ctrl *app.Controller) *inspector
 	t.xmlView.Disable()
 	t.xmlView.Wrapping = fyne.TextWrapOff
 
-	t.btnCopy = widget.NewButton("Copy Sanitized XML", func() {
+	t.btnCopy = widget.NewButton("Copy Sanitized Payload", func() {
 		if w != nil && w.Clipboard() != nil {
 			w.Clipboard().SetContent(t.xmlView.Text)
 			kind := "Sanitized"
 			if ctrl.RevealSensitive() {
 				kind = "Raw (unredacted)"
 			}
-			ctrl.Notify(kind + " SOAP/XML copied to clipboard.")
+			ctrl.Notify(kind + " protocol payload copied to clipboard.")
 		}
 	})
+
+	t.protoFilter = widget.NewSelect([]string{"ALL", "CWMP", "USP"}, func(string) {
+		t.applyInspectorFilter()
+	})
+	t.protoFilter.SetSelected("ALL")
 
 	t.chkReveal = widget.NewCheck("Show Sensitive Values", func(checked bool) {
 		if t.suppressReveal {
@@ -58,23 +65,32 @@ func newInspectorTab(a fyne.App, w fyne.Window, ctrl *app.Controller) *inspector
 	})
 	t.chkReveal.SetChecked(ctrl.RevealSensitive())
 
-	t.table = simpleTable([]string{"Time", "Device", "Direction", "HTTP", "CWMP Method", "CWMP ID"}, []float32{80, 145, 90, 50, 165, 110}, func() [][]string {
-		rows := make([][]string, len(t.entries))
-		for i := range t.entries {
-			e := t.entries[len(t.entries)-1-i]
+	t.table = simpleTable([]string{"Time", "Proto", "Device", "Direction", "Status", "Method / Msg", "Msg / CWMP ID"}, []float32{75, 80, 145, 115, 50, 155, 110}, func() [][]string {
+		rows := make([][]string, len(t.filtered))
+		for i := range t.filtered {
+			e := t.filtered[len(t.filtered)-1-i]
+			proto := e.Protocol
+			if proto == "" {
+				proto = "CWMP"
+			}
+			st := "-"
+			if e.HTTPStatus > 0 {
+				st = fmt.Sprintf("%d", e.HTTPStatus)
+			}
 			rows[i] = []string{
 				e.Time.Format("15:04:05"),
+				proto,
 				e.DeviceKey,
 				e.Direction,
-				fmt.Sprintf("%d", e.HTTPStatus),
+				st,
 				e.Method,
 				e.CWMPID,
 			}
 		}
 		return rows
 	}, func(row int) {
-		idx := len(t.entries) - 1 - row
-		if idx < 0 || idx >= len(t.entries) {
+		idx := len(t.filtered) - 1 - row
+		if idx < 0 || idx >= len(t.filtered) {
 			return
 		}
 		t.selected = idx
@@ -84,18 +100,19 @@ func newInspectorTab(a fyne.App, w fyne.Window, ctrl *app.Controller) *inspector
 	btnClear := widget.NewButton("Clear Inspector", func() {
 		ctrl.Inspector().Clear()
 		t.entries = nil
+		t.filtered = nil
 		t.selected = -1
 		t.xmlView.SetText("")
 		t.table.Refresh()
 	})
 
 	detailCard := container.NewBorder(
-		toolbar(makeSectionHeader("SOAP / XML Payload"), t.chkReveal, t.btnCopy, btnClear),
+		toolbar(makeSectionHeader("SOAP XML / USP JSON Payload"), t.protoFilter, t.chkReveal, t.btnCopy, btnClear),
 		nil, nil, nil,
 		t.xmlView,
 	)
 
-	split := container.NewVSplit(wrapCard("CWMP Protocol Exchanges", t.table), detailCard)
+	split := container.NewVSplit(wrapCard("CWMP & USP Protocol Exchanges", t.table), detailCard)
 	split.Offset = 0.48
 	t.root = split
 	return t
@@ -103,21 +120,56 @@ func newInspectorTab(a fyne.App, w fyne.Window, ctrl *app.Controller) *inspector
 
 func (t *inspectorTab) updateCopyLabel(reveal bool) {
 	if reveal {
-		t.btnCopy.SetText("Copy Raw XML")
+		t.btnCopy.SetText("Copy Raw Payload")
 	} else {
-		t.btnCopy.SetText("Copy Sanitized XML")
+		t.btnCopy.SetText("Copy Sanitized Payload")
+	}
+}
+
+func (t *inspectorTab) applyInspectorFilter() {
+	sel := "ALL"
+	if t.protoFilter != nil && t.protoFilter.Selected != "" {
+		sel = t.protoFilter.Selected
+	}
+	out := make([]cwmp.InspectorEntry, 0, len(t.entries))
+	for _, e := range t.entries {
+		proto := e.Protocol
+		if proto == "" {
+			proto = "CWMP"
+		}
+		if sel == "CWMP" && proto != "CWMP" {
+			continue
+		}
+		if sel == "USP" && !strings.HasPrefix(proto, "USP") {
+			continue
+		}
+		out = append(out, e)
+	}
+	t.filtered = out
+	if t.selected >= len(out) {
+		t.selected = -1
+	}
+	if t.table != nil {
+		t.table.Refresh()
 	}
 }
 
 func (t *inspectorTab) renderSelectedPayload() {
-	if t.selected < 0 || t.selected >= len(t.entries) {
+	if t.selected < 0 || t.selected >= len(t.filtered) {
 		return
 	}
-	e := t.entries[t.selected]
+	e := t.filtered[t.selected]
 	payload := e.DisplayPayload(t.ctrl.RevealSensitive())
-	pretty := security.PrettyXML([]byte(payload))
+	proto := e.Protocol
+	if proto == "" {
+		proto = "CWMP"
+	}
+	pretty := payload
+	if proto == "CWMP" {
+		pretty = security.PrettyXML([]byte(payload))
+	}
 	if pretty == "" {
-		pretty = "(empty HTTP body)"
+		pretty = "(empty body)"
 	}
 	t.xmlView.SetText(pretty)
 }
@@ -132,7 +184,7 @@ func (t *inspectorTab) refresh(snap app.DashboardSnapshot) {
 	}
 	if len(snap.Inspector) != len(t.entries) {
 		t.entries = snap.Inspector
-		t.table.Refresh()
+		t.applyInspectorFilter()
 	}
 }
 
@@ -165,7 +217,7 @@ func newLogsTab(w fyne.Window, ctrl *app.Controller) *logsTab {
 	t.moduleSel = widget.NewSelect([]string{
 		"ALL", logging.ModAPP, logging.ModNETWORK, logging.ModDHCP, logging.ModDNS,
 		logging.ModHTTP, logging.ModCWMP, logging.ModSESSION, logging.ModPROVISION,
-		logging.ModQUEUE, logging.ModSECURITY, logging.ModDETECT, logging.ModLABNET,
+		logging.ModQUEUE, logging.ModSECURITY, logging.ModDETECT, logging.ModLABNET, logging.ModUSP,
 	}, func(string) {
 		t.applyFilter()
 	})

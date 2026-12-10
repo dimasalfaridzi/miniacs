@@ -2,7 +2,7 @@
 
 ## Overview
 
-MiniACS is a single-binary Windows AMD64 desktop utility written in Go with a Fyne v2 GUI. It isolates CPE provisioning traffic onto a dedicated network interface and coordinates DHCPv4, local authoritative DNS, and a TR-069 CWMP HTTP/SOAP server under an explicit Monitor/Provisioning mode boundary.
+MiniACS is a single-binary Windows AMD64 desktop utility written in Go with a Fyne v2 GUI. It isolates CPE provisioning traffic onto a dedicated network interface and coordinates DHCPv4 (Options 43 & 125), local authoritative DNS (with USP DNS-SD), a TR-069 CWMP HTTP/SOAP server, and a TR-369 USP Controller (WebSocket, MQTT 3.1.1/5.0, STOMP 1.2) under an explicit Monitor/Provisioning mode boundary.
 
 ```mermaid
 flowchart TD
@@ -13,7 +13,10 @@ flowchart TD
     CTRL --> DHCP["Isolated DHCPv4 Service (internal/dhcp)"]
     CTRL --> DNS["Local DNS Responder (internal/dns, UDP/TCP)"]
     CTRL --> ACS["CWMP HTTP Server (internal/cwmp)"]
+    CTRL --> USP["TR-369 USP Controller (internal/usp: WS / MQTT / STOMP + TLS)"]
     ACS --> SESS["Session Manager (Cookie + IP fallback, Reaper)"]
+    USP --> DEV
+    USP --> INSP
     SESS --> SOAP["SOAP Parser & Serializer (XML safety limits)"]
     SESS --> INSP["Sanitized CWMP Inspector (2000-entry ring buffer)"]
     SESS --> DEV["Device Registry (TR-098 / TR-181 + redacted cache)"]

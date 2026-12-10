@@ -2,6 +2,7 @@ package security
 
 import (
 	"bytes"
+	"encoding/json"
 	"encoding/xml"
 	"io"
 	"regexp"
@@ -239,4 +240,50 @@ func PrettyXML(raw []byte) string {
 		return string(raw)
 	}
 	return buf.String()
+}
+
+// RedactJSON masks any JSON field values whose keys match IsSensitiveKey and runs
+// RedactString across all string values, preserving JSON indentation where possible.
+func RedactJSON(raw []byte) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return raw
+	}
+	var doc interface{}
+	if err := json.Unmarshal(trimmed, &doc); err != nil {
+		return []byte(RedactString(string(raw)))
+	}
+	scrubbed := redactJSONValue("", doc)
+	out, err := json.MarshalIndent(scrubbed, "", "  ")
+	if err != nil {
+		return []byte(RedactString(string(raw)))
+	}
+	return out
+}
+
+func redactJSONValue(key string, v interface{}) interface{} {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(val))
+		for k, child := range val {
+			out[k] = redactJSONValue(k, child)
+		}
+		return out
+	case []interface{}:
+		out := make([]interface{}, len(val))
+		for i, child := range val {
+			out[i] = redactJSONValue(key, child)
+		}
+		return out
+	case string:
+		if key != "" && IsSensitiveKey(key) {
+			if val == "" {
+				return ""
+			}
+			return RedactedPlaceholder
+		}
+		return RedactString(val)
+	default:
+		return val
+	}
 }

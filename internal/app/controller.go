@@ -23,6 +23,7 @@ import (
 	"miniacs/internal/provision"
 	"miniacs/internal/queue"
 	"miniacs/internal/security"
+	"miniacs/internal/usp"
 )
 
 // LabNetStatus summarizes offline WAN simulation (NTP, Npcap ICMP ping responder) and TCP proxy status.
@@ -50,6 +51,7 @@ type DashboardSnapshot struct {
 	DHCPStatus         dhcp.StatusSnapshot
 	DNSStatus          dhcp.StatusSnapshot
 	ACSStatus          dhcp.StatusSnapshot
+	USPStatus          usp.StatusSnapshot
 	PortDetectProgress portdetect.ProgressSnapshot
 	PortDetections     []portdetect.DetectedEntry
 	PortDetectLogs     []string
@@ -90,6 +92,7 @@ type Controller struct {
 	secLog          *logging.Logger
 	detectLog       *logging.Logger
 	labnetLog       *logging.Logger
+	uspLog          *logging.Logger
 	configurator    *network.Configurator
 	adapters        []network.Adapter
 	registry        *device.Registry
@@ -102,6 +105,8 @@ type Controller struct {
 	dhcpSvc            *dhcp.Service
 	dnsSvc             *dns.Service
 	acsSvc             *cwmp.Server
+	uspSvc             *usp.Controller
+	uspFWActive        bool
 	portSvc            *portdetect.Service
 	portFirewallActive bool
 	ntpSvc             *labnet.NTPServer
@@ -130,6 +135,7 @@ func NewController(cfgPath string, cfg config.Config, logMgr *logging.Manager) *
 		secLog:       logMgr.For(logging.ModSECURITY),
 		detectLog:    logMgr.For(logging.ModDETECT),
 		labnetLog:    logMgr.For(logging.ModLABNET),
+		uspLog:       logMgr.For(logging.ModUSP),
 		configurator: network.NewConfigurator(),
 		registry:     device.NewRegistry(),
 		queue:        queue.NewQueue(),
@@ -442,6 +448,8 @@ func (c *Controller) SaveConfig(cfg config.Config) error {
 		dnsSvc.SetForwarding(cfg.DNS.ForwardEnabled, cfg.DNS.UpstreamServer)
 		if acsIP, err := netip.ParseAddr(cfg.EffectiveBindIP()); err == nil {
 			dnsSvc.UpdateRecords(cfg.DNS.ACSHostname, acsIP, cfg.DNS.DefaultTTL, toDNSRecords(cfg.DNS.Records))
+			sd := buildUSPDNSSDConfig(cfg, acsIP, c.activeUSP() != nil)
+			dnsSvc.UpdateUSPDNSSD(sd)
 		}
 	}
 	c.appLog.Info("Configuration saved")
@@ -570,6 +578,7 @@ func (c *Controller) StartServices(ctx context.Context) error {
 	}
 
 	if cfg.DNS.Enabled {
+		sd := buildUSPDNSSDConfig(cfg, bindIP, cfg.USP.Enabled)
 		dnsSvc = dns.NewService(dns.Options{
 			BindIP:         bindIP,
 			Port:           cfg.DNS.Port,
@@ -582,6 +591,7 @@ func (c *Controller) StartServices(ctx context.Context) error {
 			CatchAll:       cfg.DNS.CatchAll,
 			ForwardEnabled: cfg.DNS.ForwardEnabled,
 			UpstreamServer: cfg.DNS.UpstreamServer,
+			USPDNSSD:       &sd,
 			Logger:         c.dnsLog,
 		})
 		if err := dnsSvc.Start(ctx); err != nil {
@@ -612,6 +622,11 @@ func (c *Controller) StartServices(ctx context.Context) error {
 				ACSDiscoveryAlways:   cfg.DHCP.ACSDiscoveryAlways,
 				ACSURL:               cfg.ACSURL(),
 				UseDirectedBroadcast: cfg.DHCP.UseDirectedBcast,
+				USPDiscovery:         cfg.DHCP.USPDiscovery,
+				USPDiscoveryAlways:   cfg.DHCP.USPDiscoveryAlways,
+				USPControllerURL:     cfg.USPControllerURL(cfg.DHCP.USPDiscoveryMTP),
+				USPControllerEID:     cfg.USP.ControllerEndpointID,
+				USPProvisioningCode:  cfg.DHCP.USPProvisioningCode,
 			},
 			Logger: c.dhcpLog,
 		})
@@ -632,6 +647,13 @@ func (c *Controller) StartServices(ctx context.Context) error {
 	c.dnsSvc = dnsSvc
 	c.dhcpSvc = dhcpSvc
 	c.mu.Unlock()
+
+	if cfg.USP.Enabled {
+		if err := c.StartUSP(ctx); err != nil {
+			rollback()
+			return fmt.Errorf("start USP controller: %w", err)
+		}
+	}
 
 	if cfg.PortDetect.AutoStart {
 		if err := c.StartPortDetector(ctx); err != nil {
@@ -685,6 +707,14 @@ func (c *Controller) stopNetworkServicesLocked(ctx context.Context) {
 		_ = c.configurator.RemoveLabNetFirewallRules()
 		c.labnetFWActive = false
 	}
+	if c.uspSvc != nil {
+		_ = c.uspSvc.Stop(ctx)
+		c.uspSvc = nil
+	}
+	if c.uspFWActive {
+		_ = c.configurator.RemoveUSPFirewallRules()
+		c.uspFWActive = false
+	}
 	if c.dhcpSvc != nil {
 		_ = c.dhcpSvc.Stop(ctx)
 		c.dhcpSvc = nil
@@ -716,11 +746,25 @@ func (c *Controller) StartPortDetector(ctx context.Context) error {
 	}
 
 	skipProbe := make(map[uint16]bool)
+	c.mu.RLock()
+	uspSvcCur := c.uspSvc
+	c.mu.RUnlock()
 	if cfg.ACS.Enabled && cfg.ACS.Port > 0 && cfg.ACS.Port <= 65535 {
 		skipProbe[uint16(cfg.ACS.Port)] = true
 	}
 	if cfg.DNS.Enabled && cfg.DNS.Port > 0 && cfg.DNS.Port <= 65535 {
 		skipProbe[uint16(cfg.DNS.Port)] = true
+	}
+	if uspSvcCur != nil && uspSvcCur.Status().Running {
+		if cfg.USP.WSEnabled && cfg.USP.WSPort > 0 && cfg.USP.WSPort <= 65535 {
+			skipProbe[uint16(cfg.USP.WSPort)] = true
+		}
+		if cfg.USP.MQTTEnabled && !cfg.USP.MQTTUseExternal && cfg.USP.MQTTPort > 0 && cfg.USP.MQTTPort <= 65535 {
+			skipProbe[uint16(cfg.USP.MQTTPort)] = true
+		}
+		if cfg.USP.STOMPEnabled && cfg.USP.STOMPPort > 0 && cfg.USP.STOMPPort <= 65535 {
+			skipProbe[uint16(cfg.USP.STOMPPort)] = true
+		}
 	}
 	ignoreRaw := map[uint16]bool{67: true, 68: true}
 	if cfg.DNS.Enabled && cfg.DNS.Port > 0 && cfg.DNS.Port <= 65535 {
@@ -910,11 +954,25 @@ func (c *Controller) StartLabNet(ctx context.Context) error {
 	}
 
 	skipPorts := map[uint16]bool{}
+	c.mu.RLock()
+	uspSvcLab := c.uspSvc
+	c.mu.RUnlock()
 	if cfg.ACS.Enabled && cfg.ACS.Port > 0 && cfg.ACS.Port <= 65535 {
 		skipPorts[uint16(cfg.ACS.Port)] = true
 	}
 	if cfg.DNS.Enabled && cfg.DNS.Port > 0 && cfg.DNS.Port <= 65535 {
 		skipPorts[uint16(cfg.DNS.Port)] = true
+	}
+	if uspSvcLab != nil && uspSvcLab.Status().Running {
+		if cfg.USP.WSEnabled && cfg.USP.WSPort > 0 && cfg.USP.WSPort <= 65535 {
+			skipPorts[uint16(cfg.USP.WSPort)] = true
+		}
+		if cfg.USP.MQTTEnabled && !cfg.USP.MQTTUseExternal && cfg.USP.MQTTPort > 0 && cfg.USP.MQTTPort <= 65535 {
+			skipPorts[uint16(cfg.USP.MQTTPort)] = true
+		}
+		if cfg.USP.STOMPEnabled && cfg.USP.STOMPPort > 0 && cfg.USP.STOMPPort <= 65535 {
+			skipPorts[uint16(cfg.USP.STOMPPort)] = true
+		}
 	}
 
 	var proxyRules []labnet.ProxyRule
@@ -1091,7 +1149,8 @@ func (c *Controller) ServicesRunning() bool {
 	defer c.mu.RUnlock()
 	return (c.dhcpSvc != nil && c.dhcpSvc.Status().State == dhcp.StateRunning) ||
 		(c.dnsSvc != nil && c.dnsSvc.Status().State == dhcp.StateRunning) ||
-		(c.acsSvc != nil && c.acsSvc.Status().State == dhcp.StateRunning)
+		(c.acsSvc != nil && c.acsSvc.Status().State == dhcp.StateRunning) ||
+		(c.uspSvc != nil && c.uspSvc.Status().Running)
 }
 
 func expDuration(minutes int) time.Duration {
@@ -1101,8 +1160,38 @@ func expDuration(minutes int) time.Duration {
 	return time.Duration(minutes) * time.Minute
 }
 
-// QueueReadOnly enqueues a read-only CWMP task (GPN, GPV, or GetRPCMethods) for a device.
+// QueueReadOnly enqueues a read-only CWMP task (or runs live USP Get/GetSupportedDM) for a device.
 func (c *Controller) QueueReadOnly(deviceKey string, kind queue.TaskKind, path string, nextLevel bool) error {
+	if dev, ok := c.registry.Get(deviceKey); ok && isUSPDevice(dev) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			uspSvc := c.activeUSP()
+			if uspSvc == nil {
+				c.Notify("USP Controller is not running")
+				return
+			}
+			target := strings.TrimSpace(path)
+			if target == "" {
+				target = "Device."
+			}
+			switch kind {
+			case queue.KindGetParameterNames:
+				if _, err := uspSvc.GetSupportedDM(ctx, dev.EndpointID, []string{target}, nextLevel); err != nil {
+					c.Notify("USP GetSupportedDM failed: " + err.Error())
+					return
+				}
+				c.Notify("USP GetSupportedDM refreshed " + target)
+			default:
+				if _, err := uspSvc.Get(ctx, dev.EndpointID, []string{target}); err != nil {
+					c.Notify("USP Get failed: " + err.Error())
+					return
+				}
+				c.Notify("USP Get refreshed " + target)
+			}
+		}()
+		return nil
+	}
 	cfg := c.Config()
 	now := time.Now()
 	task := queue.Task{
@@ -1134,6 +1223,30 @@ func (c *Controller) RefreshPath(deviceKey, path string) error {
 		return fmt.Errorf("device %q not found", deviceKey)
 	}
 	path = strings.TrimSpace(path)
+	if isUSPDevice(dev) {
+		if path == "" {
+			path = "Device."
+		}
+		uspSvc := c.activeUSP()
+		if uspSvc == nil {
+			return errors.New("USP Controller is not running")
+		}
+		c.Notify("Refreshing USP path " + path + "...")
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if strings.HasSuffix(path, ".") {
+				_, _ = uspSvc.GetSupportedDM(ctx, dev.EndpointID, []string{path}, false)
+			}
+			vals, err := uspSvc.Get(ctx, dev.EndpointID, []string{path})
+			if err != nil {
+				c.Notify("USP refresh failed: " + err.Error())
+				return
+			}
+			c.Notify(fmt.Sprintf("USP refreshed %s (%d parameter(s))", path, len(vals)))
+		}()
+		return nil
+	}
 	if path == "" {
 		path = dev.DataModel.RootPrefix()
 	}
@@ -1208,7 +1321,8 @@ func (c *Controller) QueueSetParameterValues(deviceKey string, params []queue.Se
 	if c.Mode() != config.ModeProvisioning {
 		return queue.Task{}, errors.New("SetParameterValues is blocked in Monitor mode; switch to Provisioning mode first")
 	}
-	if _, ok := c.registry.Get(deviceKey); !ok {
+	dev, ok := c.registry.Get(deviceKey)
+	if !ok {
 		return queue.Task{}, fmt.Errorf("device %q not found", deviceKey)
 	}
 	if len(params) == 0 {
@@ -1225,6 +1339,38 @@ func (c *Controller) QueueSetParameterValues(deviceKey string, params []queue.Se
 			security.RegisterSecret(params[i].Value)
 		}
 		names = append(names, params[i].Name)
+	}
+
+	if isUSPDevice(dev) {
+		uspSvc := c.activeUSP()
+		if uspSvc == nil {
+			return queue.Task{}, errors.New("USP Controller is not running")
+		}
+		pmap := make(map[string]string, len(params))
+		for _, p := range params {
+			pmap[p.Name] = p.Value
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := uspSvc.Set(ctx, dev.EndpointID, "", pmap, false); err != nil {
+			return queue.Task{}, err
+		}
+		now := time.Now()
+		tk, _ := c.queue.Enqueue(queue.Task{
+			DeviceKey: deviceKey,
+			Kind:      queue.KindSetParameterValues,
+			ReadOnly:  false,
+			Approved:  true,
+			SetParams: params,
+			ExpiresAt: now.Add(5 * time.Minute),
+			DedupKey:  queue.ComputeDedupKey(deviceKey, queue.KindSetParameterValues, fmt.Sprintf("usp|%d", now.UnixNano())),
+		}, now)
+		if tk.ID != "" {
+			_ = c.queue.NextDeliverable(deviceKey, config.ModeProvisioning, now)
+			c.queue.Complete(tk.ID, fmt.Sprintf("USP Set applied (%d param(s))", len(params)), false, now)
+		}
+		c.Notify(fmt.Sprintf("USP Set applied on %s (%d param(s))", deviceKey, len(params)))
+		return tk, nil
 	}
 
 	cfg := c.Config()
@@ -1253,12 +1399,40 @@ func (c *Controller) QueueAddObject(deviceKey, objectPath string) (queue.Task, e
 	if c.Mode() != config.ModeProvisioning {
 		return queue.Task{}, errors.New("AddObject is blocked in Monitor mode; switch to Provisioning mode first")
 	}
-	if _, ok := c.registry.Get(deviceKey); !ok {
+	dev, ok := c.registry.Get(deviceKey)
+	if !ok {
 		return queue.Task{}, fmt.Errorf("device %q not found", deviceKey)
 	}
 	objectPath = strings.TrimSpace(objectPath)
 	if objectPath == "" || !strings.HasSuffix(objectPath, ".") {
 		return queue.Task{}, fmt.Errorf("AddObject path must be an object path ending with '.' (got %q)", objectPath)
+	}
+	if isUSPDevice(dev) {
+		uspSvc := c.activeUSP()
+		if uspSvc == nil {
+			return queue.Task{}, errors.New("USP Controller is not running")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		inst, err := uspSvc.Add(ctx, dev.EndpointID, objectPath, nil)
+		if err != nil {
+			return queue.Task{}, err
+		}
+		now := time.Now()
+		tk, _ := c.queue.Enqueue(queue.Task{
+			DeviceKey: deviceKey,
+			Kind:      queue.KindAddObject,
+			Approved:  true,
+			ParamPath: objectPath,
+			ExpiresAt: now.Add(5 * time.Minute),
+			DedupKey:  queue.ComputeDedupKey(deviceKey, queue.KindAddObject, fmt.Sprintf("usp|%s|%d", objectPath, now.UnixNano())),
+		}, now)
+		if tk.ID != "" {
+			_ = c.queue.NextDeliverable(deviceKey, config.ModeProvisioning, now)
+			c.queue.Complete(tk.ID, "USP Add -> "+inst, false, now)
+		}
+		c.Notify(fmt.Sprintf("USP Add created instance %s on %s", inst, deviceKey))
+		return tk, nil
 	}
 	cfg := c.Config()
 	now := time.Now()
@@ -1285,12 +1459,39 @@ func (c *Controller) QueueDeleteObject(deviceKey, objectPath string) (queue.Task
 	if c.Mode() != config.ModeProvisioning {
 		return queue.Task{}, errors.New("DeleteObject is blocked in Monitor mode; switch to Provisioning mode first")
 	}
-	if _, ok := c.registry.Get(deviceKey); !ok {
+	dev, ok := c.registry.Get(deviceKey)
+	if !ok {
 		return queue.Task{}, fmt.Errorf("device %q not found", deviceKey)
 	}
 	objectPath = strings.TrimSpace(objectPath)
 	if objectPath == "" || !strings.HasSuffix(objectPath, ".") {
 		return queue.Task{}, fmt.Errorf("DeleteObject path must be an instance path ending with '.' (got %q)", objectPath)
+	}
+	if isUSPDevice(dev) {
+		uspSvc := c.activeUSP()
+		if uspSvc == nil {
+			return queue.Task{}, errors.New("USP Controller is not running")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if _, err := uspSvc.Delete(ctx, dev.EndpointID, []string{objectPath}); err != nil {
+			return queue.Task{}, err
+		}
+		now := time.Now()
+		tk, _ := c.queue.Enqueue(queue.Task{
+			DeviceKey: deviceKey,
+			Kind:      queue.KindDeleteObject,
+			Approved:  true,
+			ParamPath: objectPath,
+			ExpiresAt: now.Add(5 * time.Minute),
+			DedupKey:  queue.ComputeDedupKey(deviceKey, queue.KindDeleteObject, fmt.Sprintf("usp|%s|%d", objectPath, now.UnixNano())),
+		}, now)
+		if tk.ID != "" {
+			_ = c.queue.NextDeliverable(deviceKey, config.ModeProvisioning, now)
+			c.queue.Complete(tk.ID, "USP Delete -> "+objectPath, false, now)
+		}
+		c.Notify(fmt.Sprintf("USP Delete removed %s on %s", objectPath, deviceKey))
+		return tk, nil
 	}
 	cfg := c.Config()
 	now := time.Now()
@@ -1317,8 +1518,16 @@ func (c *Controller) QueueReboot(deviceKey string) (queue.Task, error) {
 	if c.Mode() != config.ModeProvisioning {
 		return queue.Task{}, errors.New("Reboot is blocked in Monitor mode; switch to Provisioning mode first")
 	}
-	if _, ok := c.registry.Get(deviceKey); !ok {
+	dev, ok := c.registry.Get(deviceKey)
+	if !ok {
 		return queue.Task{}, fmt.Errorf("device %q not found", deviceKey)
+	}
+	if isUSPDevice(dev) {
+		res, err := c.ExecuteUSPOperate(context.Background(), deviceKey, "Device.Reboot()", nil)
+		if err != nil {
+			return queue.Task{}, err
+		}
+		return queue.Task{ID: res.CommandKey, DeviceKey: deviceKey, Kind: queue.KindReboot}, nil
 	}
 	cfg := c.Config()
 	now := time.Now()
@@ -1344,8 +1553,16 @@ func (c *Controller) QueueFactoryReset(deviceKey string) (queue.Task, error) {
 	if c.Mode() != config.ModeProvisioning {
 		return queue.Task{}, errors.New("FactoryReset is blocked in Monitor mode; switch to Provisioning mode first")
 	}
-	if _, ok := c.registry.Get(deviceKey); !ok {
+	dev, ok := c.registry.Get(deviceKey)
+	if !ok {
 		return queue.Task{}, fmt.Errorf("device %q not found", deviceKey)
+	}
+	if isUSPDevice(dev) {
+		res, err := c.ExecuteUSPOperate(context.Background(), deviceKey, "Device.FactoryReset()", nil)
+		if err != nil {
+			return queue.Task{}, err
+		}
+		return queue.Task{ID: res.CommandKey, DeviceKey: deviceKey, Kind: queue.KindFactoryReset}, nil
 	}
 	cfg := c.Config()
 	now := time.Now()
@@ -1538,6 +1755,7 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 	dhcpSvc := c.dhcpSvc
 	dnsSvc := c.dnsSvc
 	acsSvc := c.acsSvc
+	uspSvc := c.uspSvc
 	portSvc := c.portSvc
 	ntpSvc := c.ntpSvc
 	icmpSvc := c.icmpSvc
@@ -1559,6 +1777,13 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 	acsSt := dhcp.StatusSnapshot{Name: "ACS", State: dhcp.StateStopped}
 	if acsSvc != nil {
 		acsSt = acsSvc.Status()
+	}
+	uspSt := usp.StatusSnapshot{
+		EndpointID: cfg.USP.ControllerEndpointID,
+		TLSEnabled: cfg.USP.TLSEnabled,
+	}
+	if uspSvc != nil {
+		uspSt = uspSvc.Status()
 	}
 	portProg := portdetect.ProgressSnapshot{
 		RawEnabled:       cfg.PortDetect.EnableRaw,
@@ -1625,6 +1850,7 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 		DHCPStatus:         dhcpSt,
 		DNSStatus:          dnsSt,
 		ACSStatus:          acsSt,
+		USPStatus:          uspSt,
 		PortDetectProgress: portProg,
 		PortDetections:     portDets,
 		PortDetectLogs:     portLogs,
@@ -1656,4 +1882,244 @@ func toDNSRecords(in []config.DNSRecord) []dns.RecordEntry {
 		})
 	}
 	return out
+}
+
+func isUSPDevice(dev device.Device) bool {
+	return dev.Protocol != "" && dev.Protocol != device.ProtoCWMP
+}
+
+func (c *Controller) activeUSP() *usp.Controller {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.uspSvc != nil && c.uspSvc.Status().Running {
+		return c.uspSvc
+	}
+	return nil
+}
+
+// StartUSP starts the TR-369 USP Controller (WebSocket, MQTT, STOMP) strictly on EffectiveBindIP.
+func (c *Controller) StartUSP(ctx context.Context) error {
+	if act := c.activeUSP(); act != nil {
+		return errors.New("USP Controller is already running")
+	}
+	cfg := c.Config()
+	bindIP, err := netip.ParseAddr(cfg.EffectiveBindIP())
+	if err != nil || !bindIP.Is4() {
+		return fmt.Errorf("invalid bind IP %q for USP Controller", cfg.EffectiveBindIP())
+	}
+
+	opts := c.buildUSPOptions(cfg, bindIP)
+	svc := usp.NewController(opts)
+	isLoopback := cfg.Network.AdapterName == config.LoopbackAdapterName
+
+	fwAdded := false
+	if !isLoopback && cfg.Network.CreateFirewallRules && c.configurator.IsElevated() {
+		wsPort, mqttPort, stompPort := 0, 0, 0
+		if cfg.USP.WSEnabled {
+			wsPort = cfg.USP.WSPort
+		}
+		if cfg.USP.MQTTEnabled && !cfg.USP.MQTTUseExternal {
+			mqttPort = cfg.USP.MQTTPort
+		}
+		if cfg.USP.STOMPEnabled {
+			stompPort = cfg.USP.STOMPPort
+		}
+		if err := c.configurator.AddUSPFirewallRules(cfg.Network.LocalIP, cfg.Network.SubnetMask, wsPort, mqttPort, stompPort); err != nil {
+			c.uspLog.Warn("Failed to add USP firewall rules", "error", err)
+		} else {
+			fwAdded = true
+			c.uspLog.Info("Created temporary MiniACS USP firewall rules")
+		}
+	}
+
+	if err := svc.Start(ctx); err != nil {
+		if fwAdded {
+			_ = c.configurator.RemoveUSPFirewallRules()
+		}
+		return err
+	}
+
+	c.mu.Lock()
+	c.uspSvc = svc
+	c.uspFWActive = fwAdded
+	dnsSvc := c.dnsSvc
+	c.mu.Unlock()
+	if dnsSvc != nil {
+		dnsSvc.UpdateUSPDNSSD(buildUSPDNSSDConfig(cfg, bindIP, true))
+	}
+	c.Notify("USP (TR-369) Controller started on " + bindIP.String())
+	return nil
+}
+
+// StopUSP stops the TR-369 USP Controller and removes any temporary USP firewall rules.
+func (c *Controller) StopUSP(ctx context.Context) error {
+	c.mu.Lock()
+	svc := c.uspSvc
+	fwActive := c.uspFWActive
+	dnsSvc := c.dnsSvc
+	cfg := c.cfg.Clone()
+	c.uspSvc = nil
+	c.uspFWActive = false
+	c.mu.Unlock()
+	if svc != nil {
+		_ = svc.Stop(ctx)
+	}
+	if fwActive {
+		_ = c.configurator.RemoveUSPFirewallRules()
+	}
+	if dnsSvc != nil {
+		if acsIP, err := netip.ParseAddr(cfg.EffectiveBindIP()); err == nil {
+			dnsSvc.UpdateUSPDNSSD(buildUSPDNSSDConfig(cfg, acsIP, false))
+		}
+	}
+	c.Notify("USP (TR-369) Controller stopped.")
+	return nil
+}
+
+// ExecuteUSPOperate invokes a TR-369 Operate command on a connected USP Agent (Provisioning Mode gated).
+func (c *Controller) ExecuteUSPOperate(ctx context.Context, deviceKey, command string, inputArgs map[string]string) (*usp.OperateResultSummary, error) {
+	if c.Mode() != config.ModeProvisioning {
+		return nil, errors.New("USP Operate is blocked in Monitor mode; switch to Provisioning mode first")
+	}
+	dev, ok := c.registry.Get(deviceKey)
+	if !ok {
+		return nil, fmt.Errorf("device %q not found", deviceKey)
+	}
+	if !isUSPDevice(dev) {
+		return nil, fmt.Errorf("device %s uses %s (USP Operate is only for TR-369 USP Agents)", deviceKey, dev.Protocol)
+	}
+	uspSvc := c.activeUSP()
+	if uspSvc == nil {
+		return nil, errors.New("USP Controller is not running")
+	}
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return nil, errors.New("USP command path cannot be empty")
+	}
+	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, err := uspSvc.Operate(tctx, dev.EndpointID, command, inputArgs)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	tk, _ := c.queue.Enqueue(queue.Task{
+		DeviceKey:   deviceKey,
+		Kind:        queue.KindUSPOperate,
+		Approved:    true,
+		Command:     command,
+		CommandArgs: inputArgs,
+		ExpiresAt:   now.Add(5 * time.Minute),
+		DedupKey:    queue.ComputeDedupKey(deviceKey, queue.KindUSPOperate, fmt.Sprintf("%s|%d", command, now.UnixNano())),
+	}, now)
+	if tk.ID != "" {
+		_ = c.queue.NextDeliverable(deviceKey, config.ModeProvisioning, now)
+		c.queue.Complete(tk.ID, "USP Operate "+command, false, now)
+	}
+	c.Notify("USP Operate executed: " + command)
+	return res, nil
+}
+
+// RunTR469Check runs interactive TP-469-aligned compliance tests against a connected USP Agent.
+func (c *Controller) RunTR469Check(ctx context.Context, deviceKey string) (usp.TR469Report, error) {
+	dev, ok := c.registry.Get(deviceKey)
+	if !ok {
+		return usp.TR469Report{}, fmt.Errorf("device %q not found", deviceKey)
+	}
+	if !isUSPDevice(dev) {
+		return usp.TR469Report{}, fmt.Errorf("device %s is not a TR-369 USP Agent", deviceKey)
+	}
+	uspSvc := c.activeUSP()
+	if uspSvc == nil {
+		return usp.TR469Report{}, errors.New("USP Controller is not running")
+	}
+	allowWrites := c.Mode() == config.ModeProvisioning
+	tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	rep, err := uspSvc.RunTR469Check(tctx, dev.EndpointID, allowWrites)
+	if err != nil {
+		return rep, err
+	}
+	c.Notify(fmt.Sprintf("TR-469 Quick Check on %s: %d PASS, %d FAIL, %d SKIP", deviceKey, rep.Passed, rep.Failed, rep.Skipped))
+	return rep, nil
+}
+
+// ExportUSPLabCA exports the active MiniACS USP Root CA (or custom cert) PEM file to destPath.
+func (c *Controller) ExportUSPLabCA(destPath string) error {
+	c.mu.RLock()
+	svc := c.uspSvc
+	cfg := c.cfg.Clone()
+	c.mu.RUnlock()
+	if svc != nil {
+		return svc.ExportCACert(destPath)
+	}
+	bindIP, _ := netip.ParseAddr(cfg.EffectiveBindIP())
+	tmp := usp.NewController(c.buildUSPOptions(cfg, bindIP))
+	return tmp.ExportCACert(destPath)
+}
+
+func (c *Controller) buildUSPOptions(cfg config.Config, bindIP netip.Addr) usp.Options {
+	wsPass, _ := cfg.USP.WSAuthPass()
+	mqttPass, _ := cfg.USP.MQTTAuthPass()
+	stompPass, _ := cfg.USP.STOMPAuthPass()
+	return usp.Options{
+		BindIP:                bindIP,
+		ControllerEndpointID:  cfg.USP.ControllerEndpointID,
+		WSEnabled:             cfg.USP.WSEnabled,
+		WSPort:                cfg.USP.WSPort,
+		WSPath:                cfg.USP.WSPath,
+		WSAuthUser:            cfg.USP.WSAuthUser,
+		WSAuthPass:            wsPass,
+		MQTTEnabled:           cfg.USP.MQTTEnabled,
+		MQTTPort:              cfg.USP.MQTTPort,
+		MQTTUseExternal:       cfg.USP.MQTTUseExternal,
+		MQTTExternalAddr:      cfg.USP.MQTTExternalAddr,
+		MQTTControllerTopic:   cfg.USP.MQTTControllerTopic,
+		MQTTAgentTopicPrefix:  cfg.USP.MQTTAgentTopicPrefix,
+		MQTTAuthUser:          cfg.USP.MQTTAuthUser,
+		MQTTAuthPass:          mqttPass,
+		STOMPEnabled:          cfg.USP.STOMPEnabled,
+		STOMPPort:             cfg.USP.STOMPPort,
+		STOMPControllerDest:   cfg.USP.STOMPControllerDest,
+		STOMPAgentDestPrefix:  cfg.USP.STOMPAgentDestPrefix,
+		STOMPAuthUser:         cfg.USP.STOMPAuthUser,
+		STOMPAuthPass:         stompPass,
+		AutoDiscoverOnConnect: cfg.USP.AutoDiscoverOnConnect,
+		TLS: usp.TLSOptions{
+			Enabled:           cfg.USP.TLSEnabled,
+			Mode:              cfg.USP.TLSMode,
+			CertPath:          cfg.USP.TLSCertPath,
+			KeyPath:           cfg.USP.TLSKeyPath,
+			CAPath:            cfg.USP.TLSCAPath,
+			RequireClientCert: cfg.USP.TLSRequireClientCert,
+			LocalIP:           bindIP.String(),
+			Hostnames:         []string{cfg.DNS.ACSHostname},
+		},
+		Registry:  c.registry,
+		Inspector: c.inspector,
+		Logger:    c.uspLog,
+	}
+}
+
+func buildUSPDNSSDConfig(cfg config.Config, acsIP netip.Addr, uspActive bool) dns.USPDNSSDConfig {
+	return dns.USPDNSSDConfig{
+		Enabled:       cfg.DNS.USPDNSSDEnabled && (cfg.USP.Enabled || uspActive),
+		Domain:        cfg.DHCP.DomainName,
+		TargetHost:    cfg.DNS.ACSHostname,
+		TargetIP:      acsIP,
+		ControllerEID: cfg.USP.ControllerEndpointID,
+		TTL:           cfg.DNS.DefaultTTL,
+		WSEnabled:     cfg.USP.WSEnabled,
+		WSPort:        cfg.USP.WSPort,
+		WSPath:        cfg.USP.WSPath,
+		WSTLS:         cfg.USP.TLSEnabled,
+		MQTTEnabled:   cfg.USP.MQTTEnabled && !cfg.USP.MQTTUseExternal,
+		MQTTPort:      cfg.USP.MQTTPort,
+		MQTTTopic:     cfg.USP.MQTTControllerTopic,
+		MQTTTLS:       cfg.USP.TLSEnabled,
+		STOMPEnabled:  cfg.USP.STOMPEnabled,
+		STOMPPort:     cfg.USP.STOMPPort,
+		STOMPDest:     cfg.USP.STOMPControllerDest,
+		STOMPTLS:      cfg.USP.TLSEnabled,
+	}
 }

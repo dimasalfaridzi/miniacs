@@ -179,3 +179,54 @@ func TestServiceLoopbackDORA(t *testing.T) {
 		t.Fatalf("invalid OFFER: %v", err)
 	}
 }
+
+func TestTR369USPDHCPOption124And125(t *testing.T) {
+	h := testHandler()
+	h.Cfg.USPDiscovery = true
+	h.Cfg.USPControllerURL = "ws://acs.miniacs.lab:8088/usp"
+	h.Cfg.USPControllerEID = "proto::miniacs-controller"
+	h.Cfg.USPProvisioningCode = "LAB-PROV"
+
+	mac, _ := net.ParseMAC("02:11:22:33:44:77")
+	disc, _ := dhcpv4.NewDiscovery(mac)
+	// Option 124: Enterprise 3561 + len=3 + "usp"
+	opt124 := []byte{0x00, 0x00, 0x0d, 0xe9, 3, 'u', 's', 'p'}
+	disc.UpdateOption(dhcpv4.OptGeneric(dhcpv4.GenericOptionCode(124), opt124))
+
+	res, err := h.Handle(disc, time.Now())
+	if err != nil || res == nil || res.Response == nil {
+		t.Fatalf("DISCOVER failed: %v", err)
+	}
+	if !res.Meta.USPVendor {
+		t.Fatalf("expected USPVendor=true from Option 124")
+	}
+	opt125 := res.Response.Options.Get(dhcpv4.GenericOptionCode(125))
+	if len(opt125) < 10 {
+		t.Fatalf("expected DHCP Option 125 for USP discovery, got %x", opt125)
+	}
+	// Verify Enterprise 3561 (0x00000DE9) and sub-options 25, 26, 29.
+	if opt125[0] != 0 || opt125[1] != 0 || opt125[2] != 0x0d || opt125[3] != 0xe9 {
+		t.Fatalf("wrong enterprise ID in Option 125: %x", opt125[:4])
+	}
+	subs := map[byte]string{}
+	block := opt125[5 : 5+int(opt125[4])]
+	for pos := 0; pos+2 <= len(block); {
+		code := block[pos]
+		slen := int(block[pos+1])
+		pos += 2
+		subs[code] = string(block[pos : pos+slen])
+		pos += slen
+	}
+	if subs[25] != "ws://acs.miniacs.lab:8088/usp" || subs[26] != "LAB-PROV" || subs[29] != "proto::miniacs-controller" {
+		t.Fatalf("unexpected Option 125 USP sub-options: %+v", subs)
+	}
+
+	// Verify Always flag sends Option 125 even without Option 124/60.
+	h.Cfg.USPDiscoveryAlways = true
+	mac2, _ := net.ParseMAC("02:11:22:33:44:88")
+	disc2, _ := dhcpv4.NewDiscovery(mac2)
+	res2, err := h.Handle(disc2, time.Now())
+	if err != nil || len(res2.Response.Options.Get(dhcpv4.GenericOptionCode(125))) == 0 {
+		t.Fatalf("expected Option 125 when USPDiscoveryAlways=true")
+	}
+}

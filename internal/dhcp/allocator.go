@@ -25,6 +25,7 @@ type ClientMeta struct {
 	OUI          string
 	Serial       string
 	ProductClass string
+	USPVendor    bool
 }
 
 // Lease represents an active or offered DHCPv4 address assignment.

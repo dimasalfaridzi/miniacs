@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.7.0-win7] - 2026-12-11
+
+### Added
+- **TR-369 USP Controller & TR-469 Quick Check (`internal/usp`, `internal/gui/tab_usp.go`, `tests/uspsim`)**:
+  - Zero-dependency pure-Go Protobuf codec for Broadband Forum `usp-record-1-3.proto` and `usp-msg-1-3.proto` (`Get`, `GetSupportedDM`, `GetInstances`, `GetSupportedProtocol`, `Set`, `Add`, `Delete`, `Operate`, `Notify`/`NotifyResp`, and `Error`).
+  - **All 3 Message Transfer Protocols (MTPs)**:
+    - **WebSocket MTP** (`v1.usp` / `v1.usp.bbf.org` subprotocol, `Sec-WebSocket-Extensions: bbf-usp-protocol; eid="..."` `OB-USP-Agent` interop, optional Basic Auth).
+    - **Built-in MQTT 3.1.1 & MQTT 5.0 Broker** (+ optional external MQTT broker client mode) with MQTT 5.0 `Response Topic` and OB-USP-Agent MQTT 3.1.1 `/reply-to=` topic routing and DPAPI credentials.
+    - **STOMP 1.2 MTP** with `content-length`, `reply-to-dest`, and `endpoint-id` header handling.
+  - **TLS (`wss://` / `mqtts://` / `stomp+tls`) & Custom Certificate Support**: Auto-generated persistent ECDSA Lab Root CA + leaf SAN certificates (with one-click `.pem` export) plus custom `.pem`/`.crt`/`.key`/CA bundle file selection and optional mTLS verification.
+  - **Unified GenieACS-Style Device Workspace & TR-469 Quick Check**: USP Agents appear alongside CWMP CPEs with a **`Proto`** column (`USP/WS`, `USP/MQTT`, `USP/STOMP`), live connection badge, **Operate Command** runner (populated from `GetSupportedDM`), and an interactive **TR-469 Check** diagnostic button; CWMP/USP **Inspector** displays decoded JSON payloads alongside SOAP XML with central redaction + **Show Sensitive Values** reveal.
+  - **DHCP Option 125 & Unicast DNS-SD Discovery (`internal/dhcp`, `internal/dns`, `internal/portdetect`)**: Optional DHCPv4 Option 124 detection and RFC 3925 Option 125 (Enterprise `3561`, sub-options `25`, `26`, `29`), `_usp-ctr-{ws,mqtt,stomp}._tcp` DNS-SD `PTR`/`SRV`/`TXT` records, scoped temporary `MiniACS-Temp-USP-*` Windows Firewall rules, and Port Detector recognition for WebSocket/USP, MQTT 3.1.1/5.0, and STOMP 1.2 handshakes.
+
 ## [1.6.0-win7] - 2026-12-11
 
 ### Added

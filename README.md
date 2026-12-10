@@ -1,6 +1,6 @@
 # MiniACS
 
-**MiniACS** is a lightweight, portable Windows (AMD64) desktop utility for **offline TR-069 / CWMP CPE laboratory provisioning and diagnostics** of authorized equipment under the operator's administration.
+**MiniACS** is a lightweight, portable Windows (AMD64) desktop utility for **offline TR-069 (CWMP) and TR-369 (USP) CPE laboratory provisioning and diagnostics** of authorized equipment under the operator's administration.
 
 > **Scope Notice**: MiniACS is an isolated offline lab bench utility. It does **not** implement NAT, Internet Connection Sharing (ICS), IP routing, or external DNS forwarding.
 
@@ -10,8 +10,8 @@
 
 - **Isolated Network Services**:
   - Windows network adapter enumeration and strict isolation validation (blocks interfaces with default gateways or overlapping subnets; saves `recovery.json` for automatic `netsh` IPv4 and temporary firewall cleanup).
-  - Built-in isolated DHCPv4 server with TR-069 Option 43 and Option 125 support.
-  - Local authoritative UDP/TCP DNS responder (with custom `A` records, query diagnostics, Catch-All DNS, and opt-in Upstream DNS forwarding).
+  - Built-in isolated DHCPv4 server with TR-069 Option 43, Option 124/125 parsing, and **TR-369 USP DHCP Option 125** advertisement (Enterprise `3561`, sub-options `25`, `26`, `29`).
+  - Local authoritative UDP/TCP DNS responder (with custom `A` records, query diagnostics, Catch-All DNS, **USP DNS-SD** `_usp-ctr-{ws,mqtt,stomp}._tcp` `PTR`/`SRV`/`TXT` records, and opt-in Upstream DNS forwarding).
 - **Lab WAN Simulation & Selective TCP Proxy**:
   - **Offline NTP Server (`UDP 123`)** and **Offline ICMP Ping Responder** (`8.8.8.8`, `1.1.1.1`, etc. via lazily loaded Npcap when installed) to unblock WAN-watchdog CPEs offline.
   - Opt-in **Selective TCP Passthrough Proxy** (`Listen Port -> host:port`) without Windows ICS or OS routing changes.
@@ -23,8 +23,12 @@
 - **GenieACS-Style Workflow**:
   - **Auto-Discover Tree** & **Auto-Summon**: Automatically discovers the full parameter tree (`GPN` + `GPV`) on first `Inform`/boot and triggers debounced Connection Requests when tasks are queued (both configurable in **Settings**).
   - **Write-Only Password Handling & DPAPI Creds**: Properly displays `(empty / write-only)` when CPEs return empty strings for password parameters per TR-069 specs, retains known secrets pushed via `SetParameterValues`, and stores per-device and default Connection Request credentials using **Windows DPAPI**.
+- **TR-369 USP Controller & TR-469 Quick Check (`internal/usp`)**:
+  - Zero-dependency pure-Go Protobuf engine (`usp-record-1-3` / `usp-msg-1-3`) with **WebSocket** (`v1.usp` / `v1.usp.bbf.org`), **Built-in MQTT 3.1.1 & 5.0 Broker** (plus external broker mode), and **STOMP 1.2** MTPs.
+  - Optional TLS (`wss://`, `mqtts://`, `stomp+tls`) supporting auto-generated Lab Root CA/SAN certificates or operator-loaded custom `.pem`/`.crt`/`.key` certificates and mTLS.
+  - Real-time TR-181 `GetSupportedDM`, `Get`, `GetInstances`, `Set`, `Add`, `Delete`, `Operate`, `Notify` (`Boot!`/`OnBoardRequest`), plus an interactive **TR-469 Quick Check** diagnostic runner in the Device Workspace.
 - **Responsive Multi-DPI Desktop UI**:
-  - 11-tab Fyne v2 interface (`Dashboard`, `Network`, `DHCP`, `DNS`, `Port Detector`, `WAN & Proxy`, `Devices`, `Provisioning`, `CWMP Inspector`, `Logs`, `Settings`) with `light` / `dark` / `system` themes and configurable **UI Scale** (`85%`–`150%`, plus `FYNE_SCALE` env override).
+  - 12-tab Fyne v2 interface (`Dashboard`, `Network`, `DHCP`, `DNS`, `Port Detector`, `WAN & Proxy`, `USP (TR-369)`, `Devices`, `Provisioning`, `Inspector`, `Logs`, `Settings`) with `light` / `dark` / `system` themes and configurable **UI Scale** (`85%`–`150%`, plus `FYNE_SCALE` env override).
   - Inline master/detail **Device Workspace** (`Parameters` with per-row Refresh / Edit / `+` / `−` action icons, `Connection & Actions`, `Tasks & Faults`, `Overview`) and bottom live status bar.
 - **Safety & Security**:
   - Starts in read-only **Monitor Mode** by default; configuration-changing RPCs require explicit switch to **Provisioning Mode** and confirmation.
@@ -66,7 +70,7 @@ cd miniACS
 .\scripts\test.ps1 -Race
 
 # Build standalone static executables (dist\win7\MiniACS.exe + MiniACS-debug.exe)
-.\scripts\build.ps1 -Version 1.6.0-win7 -IncludeMesa
+.\scripts\build.ps1 -Version 1.7.0-win7 -IncludeMesa
 ```
 
 ---
@@ -94,9 +98,9 @@ go run ./tests/simulator/cmd/cpesim -url http://127.0.0.1:7547/ -model tr181 -se
 
 ## Project Status
 
-- **Implemented & Tested**: Isolated DHCPv4/DNS/CWMP services, full TR-069 RPC suite (`GPN`, `GPV`, `SPV`, `AddObject`, `DeleteObject`, `Reboot`, `FactoryReset`, `Download`), Connection Request (`MD5`/`SHA-256` Digest & Basic), DPAPI profile & Connection Request credentials, inline GenieACS-style Device Workspace, multi-DPI UI scaling, synthetic CPE simulator, integration & race tests, and standalone static Windows 7+ AMD64 packaging.
-- **Needs Physical Hardware Validation**: Elevated `netsh` adapter static IPv4 apply/restore, Windows Firewall rule lifecycle, live Ethernet DHCP broadcast & physical CPE Connection Request / tree discovery timing, and HiDPI / low-resolution rendering on physical Windows 7 machines.
-- **Not Implemented**: TLS/HTTPS ACS listener, IPv6.
+- **Implemented & Tested**: Isolated DHCPv4/DNS/CWMP/USP services, full TR-069 RPC suite (`GPN`, `GPV`, `SPV`, `AddObject`, `DeleteObject`, `Reboot`, `FactoryReset`, `Download`), TR-369 USP Controller (WebSocket, built-in/external MQTT 3.1.1 & 5.0, STOMP 1.2, auto/custom TLS, `GetSupportedDM`/`Get`/`Set`/`Add`/`Delete`/`Operate`, TR-469 Quick Check), DHCP Option 125 & DNS-SD discovery, Connection Request (`MD5`/`SHA-256` Digest & Basic), DPAPI credentials, inline GenieACS-style Device Workspace, multi-DPI UI scaling, synthetic CWMP & USP simulators, integration & race tests, and standalone static Windows 7+ AMD64 packaging.
+- **Needs Physical Hardware Validation**: Elevated `netsh` adapter static IPv4 apply/restore, Windows Firewall rule lifecycle, live Ethernet DHCP broadcast & physical CWMP/USP CPE sessions & discovery timing, and HiDPI / low-resolution rendering on physical Windows 7 machines.
+- **Not Implemented**: TLS/HTTPS CWMP ACS listener (TLS is implemented for TR-369 USP listeners), IPv6.
 
 ---
 
@@ -106,6 +110,7 @@ MiniACS is built with and inspired by these open-source projects:
 
 - **[Go](https://go.dev/)** — Programming language, concurrency runtime, and standard library powering MiniACS.
 - **[GenieACS](https://github.com/genieacs/genieacs)** — Inspiration for the Device Workspace UX, per-parameter actions, auto-discovery, and auto-summon workflow.
+- **[Broadband Forum USP / OB-USP-Agent (`obuspa`)](https://github.com/BroadbandForum/obuspa)** — TR-369 / TP-469 specifications, Protobuf schemas, and WebSocket/MQTT/STOMP interoperability reference.
 - **[Fyne](https://github.com/fyne-io/fyne)** — Cross-platform desktop GUI toolkit in Go.
 - **[miekg/dns](https://github.com/miekg/dns)** — Local authoritative UDP/TCP DNS responder.
 - **[insomniacslk/dhcp](https://github.com/insomniacslk/dhcp)** — Isolated DHCPv4 server and TR-069 Option 43/125 support.

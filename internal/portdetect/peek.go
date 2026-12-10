@@ -142,6 +142,22 @@ func PeekTCPPayload(buf []byte) PeekResult {
 	}
 
 	rawStr := string(buf)
+	if strings.HasPrefix(rawStr, "CONNECT\n") || strings.HasPrefix(rawStr, "CONNECT\r\n") ||
+		strings.HasPrefix(rawStr, "STOMP\n") || strings.HasPrefix(rawStr, "STOMP\r\n") {
+		detail := "STOMP 1.2 CONNECT"
+		if strings.Contains(strings.ToLower(rawStr), "usp") {
+			detail = "STOMP 1.2 USP CONNECT"
+		}
+		return PeekResult{
+			Proto:  "STOMP/USP",
+			Detail: detail,
+		}
+	}
+
+	if mqttInfo, ok := peekMQTTConnect(buf); ok {
+		return mqttInfo
+	}
+
 	for _, m := range httpMethods {
 		if strings.HasPrefix(rawStr, m) {
 			lines := strings.Split(strings.ReplaceAll(rawStr, "\r\n", "\n"), "\n")
@@ -152,25 +168,39 @@ func PeekTCPPayload(buf []byte) PeekResult {
 			if len(parts) >= 2 {
 				reqPath = strings.TrimSpace(parts[1])
 			}
-			var host string
+			var host, upgrade, wsProto string
 			for _, ln := range lines[1:] {
 				colon := strings.IndexByte(ln, ':')
 				if colon <= 0 {
 					continue
 				}
 				hdrName := strings.TrimSpace(ln[:colon])
+				hdrVal := strings.TrimSpace(ln[colon+1:])
 				if strings.EqualFold(hdrName, "Host") {
-					host = strings.TrimSpace(ln[colon+1:])
-					break
+					host = hdrVal
+				} else if strings.EqualFold(hdrName, "Upgrade") {
+					upgrade = hdrVal
+				} else if strings.EqualFold(hdrName, "Sec-WebSocket-Protocol") {
+					wsProto = hdrVal
 				}
 				// Never extract or display Authorization / Cookie headers.
 			}
 			low := strings.ToLower(rawStr)
 			proto := "HTTP"
-			if strings.Contains(low, "soapaction") || strings.Contains(low, "cwmp") || strings.Contains(low, "envelope") {
+			switch {
+			case strings.EqualFold(upgrade, "websocket"):
+				if strings.Contains(strings.ToLower(wsProto), "v1.usp") {
+					proto = "WebSocket/USP"
+				} else {
+					proto = "WebSocket"
+				}
+			case strings.Contains(low, "soapaction") || strings.Contains(low, "cwmp") || strings.Contains(low, "envelope"):
 				proto = "HTTP/CWMP"
 			}
 			detail := fmt.Sprintf("%s %s", method, security.RedactString(reqPath))
+			if wsProto != "" {
+				detail += fmt.Sprintf(" [ws-proto: %s]", security.RedactString(wsProto))
+			}
 			if host != "" {
 				detail += fmt.Sprintf(" (Host: %s)", security.RedactString(host))
 			}
@@ -187,6 +217,67 @@ func PeekTCPPayload(buf []byte) PeekResult {
 		Proto:  "TCP",
 		Detail: fmt.Sprintf("%d bytes received", len(buf)),
 	}
+}
+
+func peekMQTTConnect(buf []byte) (PeekResult, bool) {
+	if len(buf) < 10 || (buf[0]>>4) != 1 { // MQTT CONNECT = 1
+		return PeekResult{}, false
+	}
+	pos := 1
+	for i := 0; i < 4 && pos < len(buf); i++ {
+		b := buf[pos]
+		pos++
+		if (b & 0x80) == 0 {
+			break
+		}
+	}
+	if pos+6 > len(buf) {
+		return PeekResult{}, false
+	}
+	pnameLen := int(binary.BigEndian.Uint16(buf[pos : pos+2]))
+	pos += 2
+	if pos+pnameLen+2 > len(buf) {
+		return PeekResult{}, false
+	}
+	pname := string(buf[pos : pos+pnameLen])
+	pos += pnameLen
+	if pname != "MQTT" && pname != "MQIsdp" {
+		return PeekResult{}, false
+	}
+	level := buf[pos]
+	ver := "3.1.1"
+	if level == 5 {
+		ver = "5.0"
+	} else if level == 3 {
+		ver = "3.1"
+	}
+	detail := fmt.Sprintf("MQTT %s CONNECT", ver)
+	pos += 4 // level(1) + flags(1) + keepalive(2)
+	if level == 5 && pos < len(buf) {
+		var propLen, mult int = 0, 1
+		for i := 0; i < 4 && pos < len(buf); i++ {
+			b := buf[pos]
+			pos++
+			propLen += int(b&0x7F) * mult
+			if (b & 0x80) == 0 {
+				break
+			}
+			mult *= 128
+		}
+		pos += propLen
+	}
+	if pos+2 <= len(buf) {
+		cidLen := int(binary.BigEndian.Uint16(buf[pos : pos+2]))
+		pos += 2
+		if cidLen > 0 && pos+cidLen <= len(buf) {
+			cid := security.RedactString(string(buf[pos : pos+cidLen]))
+			detail += fmt.Sprintf(" (client=%s)", cid)
+		}
+	}
+	return PeekResult{
+		Proto:  "MQTT/USP",
+		Detail: detail,
+	}, true
 }
 
 // extractTLSSNI parses a TLS ClientHello packet to extract the server_name extension (type 0x0000).

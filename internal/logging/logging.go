@@ -37,6 +37,7 @@ const (
 	ModSECURITY  = "SECURITY"
 	ModDETECT    = "DETECT"
 	ModLABNET    = "LABNET"
+	ModUSP       = "USP"
 )
 
 // Entry represents a single redacted log event stored in the ring buffer.

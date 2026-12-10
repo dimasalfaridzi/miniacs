@@ -10,7 +10,15 @@ import (
 	"miniacs/internal/security"
 )
 
-// DataModel represents the TR-069 root data model detected on a CPE.
+// Protocol identifiers for managed CPEs and USP Agents.
+const (
+	ProtoCWMP     = "CWMP"
+	ProtoUSPWS    = "USP/WS"
+	ProtoUSPMQTT  = "USP/MQTT"
+	ProtoUSPSTOMP = "USP/STOMP"
+)
+
+// DataModel represents the TR-069 / TR-369 root data model detected on a CPE.
 type DataModel string
 
 const (
@@ -71,9 +79,11 @@ func (e ParamEntry) DisplayValue(reveal bool) string {
 	return e.Value
 }
 
-// Device holds identity, capability, and cached parameter metadata for one CPE.
+// Device holds identity, capability, and cached parameter metadata for one CPE or USP Agent.
 type Device struct {
 	Key                  string
+	Protocol             string // ProtoCWMP, ProtoUSPWS, ProtoUSPMQTT, ProtoUSPSTOMP
+	EndpointID           string
 	Manufacturer         string
 	OUI                  string
 	ProductClass         string
@@ -82,6 +92,10 @@ type Device struct {
 	SoftwareVersion      string
 	CWMPVersion          string
 	CWMPNamespace        string
+	USPVersion           string
+	MTPDetails           string
+	Online               bool
+	SupportedCommands    []string
 	IPAddress            string
 	DataModel            DataModel
 	ConnectionRequestURL string
@@ -94,6 +108,24 @@ type Device struct {
 	ProvisionStatus      ProvisionStatus
 	ProvisionNote        string
 	Params               map[string]ParamEntry
+}
+
+// USPAgentInfo carries normalized USP Agent identity and parameter data into the Registry.
+type USPAgentInfo struct {
+	EndpointID   string
+	Protocol     string
+	USPVersion   string
+	MTPDetails   string
+	Online       bool
+	IPAddress    string
+	Manufacturer string
+	OUI          string
+	ProductClass string
+	SerialNumber string
+	Events       []string
+	Params       []ParamUpdate
+	Commands     []string
+	Now          time.Time
 }
 
 // InformInfo carries normalized Inform identity and parameter data into the Registry.
@@ -182,12 +214,16 @@ func (r *Registry) UpsertFromInform(info InformInfo) (Device, bool) {
 	if !exists {
 		d = &Device{
 			Key:             key,
+			Protocol:        ProtoCWMP,
 			DataModel:       ModelUnknown,
 			FirstSeen:       now,
 			ProvisionStatus: ProvNone,
 			Params:          make(map[string]ParamEntry),
 		}
 		r.devices[key] = d
+	}
+	if d.Protocol == "" {
+		d.Protocol = ProtoCWMP
 	}
 
 	if info.Manufacturer != "" {
@@ -218,6 +254,133 @@ func (r *Registry) UpsertFromInform(info InformInfo) (Device, bool) {
 
 	r.ingestParamsLocked(d, info.Params, now)
 	return cloneDevice(d), !exists
+}
+
+// UpsertUSPAgent creates or updates a USP Agent entry keyed by EndpointID (fallback OUI-PC-SN).
+func (r *Registry) UpsertUSPAgent(info USPAgentInfo) (Device, bool) {
+	now := info.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	key := strings.TrimSpace(info.EndpointID)
+	if key == "" {
+		key = MakeKey(info.OUI, info.ProductClass, info.SerialNumber)
+	}
+	proto := strings.TrimSpace(info.Protocol)
+	if proto == "" {
+		proto = ProtoUSPWS
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	d, exists := r.devices[key]
+	if !exists {
+		d = &Device{
+			Key:             key,
+			Protocol:        proto,
+			EndpointID:      key,
+			DataModel:       ModelTR181,
+			FirstSeen:       now,
+			ProvisionStatus: ProvNone,
+			Params:          make(map[string]ParamEntry),
+		}
+		r.devices[key] = d
+	}
+
+	d.Protocol = proto
+	if info.EndpointID != "" {
+		d.EndpointID = info.EndpointID
+	}
+	if info.USPVersion != "" {
+		d.USPVersion = info.USPVersion
+	}
+	if info.MTPDetails != "" {
+		d.MTPDetails = info.MTPDetails
+	}
+	d.Online = info.Online
+	if info.IPAddress != "" {
+		d.IPAddress = info.IPAddress
+	}
+	if info.Manufacturer != "" {
+		d.Manufacturer = info.Manufacturer
+	}
+	if info.OUI != "" {
+		d.OUI = info.OUI
+	}
+	if info.ProductClass != "" {
+		d.ProductClass = info.ProductClass
+	}
+	if info.SerialNumber != "" {
+		d.SerialNumber = info.SerialNumber
+	}
+	if d.DataModel == ModelUnknown {
+		d.DataModel = ModelTR181
+	}
+	if len(info.Events) > 0 {
+		d.LastEvents = append([]string(nil), info.Events...)
+		d.LastEventSummary = strings.Join(info.Events, ", ")
+		d.InformCount++
+	} else if !exists {
+		d.LastEventSummary = "Connected (" + proto + ")"
+		d.InformCount++
+	}
+	d.LastSeen = now
+	if len(info.Commands) > 0 {
+		mergeCommandsLocked(d, info.Commands)
+	}
+	r.ingestParamsLocked(d, info.Params, now)
+	return cloneDevice(d), !exists
+}
+
+// SetUSPOnline updates a USP Agent's live connection status and MTP details.
+func (r *Registry) SetUSPOnline(key string, online bool, mtpDetails string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.devices[key]
+	if !ok {
+		return
+	}
+	d.Online = online
+	if mtpDetails != "" {
+		d.MTPDetails = mtpDetails
+	}
+	if online {
+		d.LastSeen = time.Now()
+	}
+}
+
+// UpdateUSPCommands merges supported USP Operate command paths for a device.
+func (r *Registry) UpdateUSPCommands(key string, cmds []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, ok := r.devices[key]
+	if !ok {
+		return
+	}
+	mergeCommandsLocked(d, cmds)
+	d.LastSeen = time.Now()
+}
+
+func mergeCommandsLocked(d *Device, cmds []string) {
+	seen := make(map[string]struct{}, len(d.SupportedCommands)+len(cmds))
+	for _, c := range d.SupportedCommands {
+		if c != "" {
+			seen[c] = struct{}{}
+		}
+	}
+	for _, c := range cmds {
+		c = strings.TrimSpace(c)
+		if c != "" {
+			seen[c] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for c := range seen {
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	d.SupportedCommands = out
 }
 
 // UpdateParams merges GPV/Inform parameter values into the device cache, redacting secrets at ingest.
@@ -436,6 +599,7 @@ func detectModelFromName(d *Device, name string) {
 func cloneDevice(d *Device) Device {
 	cp := *d
 	cp.LastEvents = append([]string(nil), d.LastEvents...)
+	cp.SupportedCommands = append([]string(nil), d.SupportedCommands...)
 	cp.Params = make(map[string]ParamEntry, len(d.Params))
 	for k, v := range d.Params {
 		if v.Writable != nil {

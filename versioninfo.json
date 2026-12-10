@@ -2,13 +2,13 @@
   "FixedFileInfo": {
     "FileVersion": {
       "Major": 1,
-      "Minor": 6,
+      "Minor": 7,
       "Patch": 0,
       "Build": 0
     },
     "ProductVersion": {
       "Major": 1,
-      "Minor": 6,
+      "Minor": 7,
       "Patch": 0,
       "Build": 0
     },
@@ -19,15 +19,15 @@
     "FileSubType": "00"
   },
   "StringFileInfo": {
-    "Comments": "Offline laboratory TR-069/CWMP CPE provisioning and diagnostic utility",
+    "Comments": "Offline laboratory TR-069 CWMP and TR-369 USP CPE provisioning and diagnostic utility",
     "CompanyName": "MiniACS",
     "FileDescription": "MiniACS — Windows CPE Provisioning Utility",
-    "FileVersion": "1.6.0.0",
+    "FileVersion": "1.7.0.0",
     "InternalName": "MiniACS",
     "LegalCopyright": "Authorized laboratory use only",
     "OriginalFilename": "MiniACS.exe",
     "ProductName": "MiniACS",
-    "ProductVersion": "1.6.0.0"
+    "ProductVersion": "1.7.0.0"
   },
   "VarFileInfo": {
     "Translation": {

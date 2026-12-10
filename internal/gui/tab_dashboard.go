@@ -24,6 +24,7 @@ type dashboardTab struct {
 	lblDHCP      *widget.Label
 	lblDNS       *widget.Label
 	lblACS       *widget.Label
+	lblUSP       *widget.Label
 	lblLeases    *widget.Label
 	lblDevices   *widget.Label
 	lblSessions  *widget.Label
@@ -43,6 +44,7 @@ func newDashboardTab(w fyne.Window, ctrl *app.Controller) *dashboardTab {
 		lblDHCP:      widget.NewLabel("-"),
 		lblDNS:       widget.NewLabel("-"),
 		lblACS:       widget.NewLabel("-"),
+		lblUSP:       widget.NewLabel("-"),
 		lblLeases:    widget.NewLabel("0"),
 		lblDevices:   widget.NewLabel("0"),
 		lblSessions:  widget.NewLabel("0"),
@@ -91,6 +93,7 @@ func newDashboardTab(w fyne.Window, ctrl *app.Controller) *dashboardTab {
 		{widget.NewLabel("DHCP Service:"), t.lblDHCP},
 		{widget.NewLabel("DNS Service:"), t.lblDNS},
 		{widget.NewLabel("ACS Service:"), t.lblACS},
+		{widget.NewLabel("USP (TR-369):"), t.lblUSP},
 	}))
 
 	countersCard := wrapCard("Live Telemetry", kvGrid([][2]fyne.CanvasObject{
@@ -128,8 +131,13 @@ func (t *dashboardTab) refresh(snap app.DashboardSnapshot) {
 	t.lblDHCP.SetText(formatSvcStatus(snap.DHCPStatus))
 	t.lblDNS.SetText(formatSvcStatus(snap.DNSStatus))
 	t.lblACS.SetText(formatSvcStatus(snap.ACSStatus))
+	if snap.USPStatus.Running {
+		t.lblUSP.SetText(fmt.Sprintf("Running (%d agent(s))", len(snap.USPStatus.Agents)))
+	} else {
+		t.lblUSP.SetText("Stopped")
+	}
 
-	running := snap.DHCPStatus.State == "Running" || snap.DNSStatus.State == "Running" || snap.ACSStatus.State == "Running"
+	running := snap.DHCPStatus.State == "Running" || snap.DNSStatus.State == "Running" || snap.ACSStatus.State == "Running" || snap.USPStatus.Running
 	if running {
 		t.btnStart.Disable()
 		t.btnStop.Enable()

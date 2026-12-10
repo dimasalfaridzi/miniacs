@@ -232,3 +232,62 @@ func TestServiceForwardingWithLocalOverride(t *testing.T) {
 		t.Fatalf("upstream forwarding failed: r=%+v err=%v", rFwd, err)
 	}
 }
+
+func TestUSPDNSSDRecords(t *testing.T) {
+	sdCfg := USPDNSSDConfig{
+		Enabled:       true,
+		Domain:        "miniacs.lab",
+		TargetHost:    "acs.miniacs.lab",
+		TargetIP:      netip.MustParseAddr("192.168.77.1"),
+		ControllerEID: "proto::miniacs-controller",
+		TTL:           60,
+		WSEnabled:     true,
+		WSPort:        8088,
+		WSPath:        "/usp",
+		WSTLS:         true,
+		MQTTEnabled:   true,
+		MQTTPort:      1883,
+		MQTTTopic:     "usp/controller/miniacs",
+		STOMPEnabled:  true,
+		STOMPPort:     61613,
+		STOMPDest:     "/queue/usp/controller/miniacs",
+	}
+
+	// PTR _usp-ctr-ws._tcp.miniacs.lab.
+	qPTR := new(mdns.Msg)
+	qPTR.SetQuestion("_usp-ctr-ws._tcp.miniacs.lab.", mdns.TypePTR)
+	resp, rcode, _, matched := BuildUSPDNSSDReply(qPTR, sdCfg)
+	if !matched || rcode != "NOERROR" || len(resp.Answer) != 1 {
+		t.Fatalf("PTR failed: matched=%v rcode=%s len=%d", matched, rcode, len(resp.Answer))
+	}
+	if ptr, ok := resp.Answer[0].(*mdns.PTR); !ok || ptr.Ptr != "miniacs._usp-ctr-ws._tcp.miniacs.lab." {
+		t.Fatalf("unexpected PTR answer: %+v", resp.Answer[0])
+	}
+	if len(resp.Extra) < 3 {
+		t.Fatalf("expected SRV+TXT+A extra records, got %d", len(resp.Extra))
+	}
+
+	// SRV _usp-ctr-mqtt._tcp.miniacs.lab.
+	qSRV := new(mdns.Msg)
+	qSRV.SetQuestion("miniacs._usp-ctr-mqtt._tcp.miniacs.lab.", mdns.TypeSRV)
+	respSRV, _, _, matchedSRV := BuildUSPDNSSDReply(qSRV, sdCfg)
+	if !matchedSRV || len(respSRV.Answer) != 1 {
+		t.Fatalf("SRV failed: matched=%v", matchedSRV)
+	}
+	if srv, ok := respSRV.Answer[0].(*mdns.SRV); !ok || srv.Port != 1883 || srv.Target != "acs.miniacs.lab." {
+		t.Fatalf("unexpected SRV answer: %+v", respSRV.Answer[0])
+	}
+
+	// TXT _usp-ctr-stomp._tcp.local.
+	qTXT := new(mdns.Msg)
+	qTXT.SetQuestion("miniacs._usp-ctr-stomp._tcp.local.", mdns.TypeTXT)
+	respTXT, _, _, matchedTXT := BuildUSPDNSSDReply(qTXT, sdCfg)
+	if !matchedTXT || len(respTXT.Answer) != 1 {
+		t.Fatalf("TXT failed: matched=%v", matchedTXT)
+	}
+	txt := respTXT.Answer[0].(*mdns.TXT)
+	joined := fmt.Sprintf("%v", txt.Txt)
+	if len(txt.Txt) < 3 || txt.Txt[0] != "path=/queue/usp/controller/miniacs" {
+		t.Fatalf("unexpected TXT records: %s", joined)
+	}
+}

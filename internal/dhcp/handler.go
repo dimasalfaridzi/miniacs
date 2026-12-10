@@ -24,6 +24,11 @@ type HandlerConfig struct {
 	ACSDiscoveryAlways   bool
 	ACSURL               string
 	UseDirectedBroadcast bool
+	USPDiscovery         bool
+	USPDiscoveryAlways   bool
+	USPControllerURL     string
+	USPControllerEID     string
+	USPProvisioningCode  string
 }
 
 // Handler processes decoded DHCPv4 requests and produces responses and destinations.
@@ -200,6 +205,13 @@ func (h *Handler) buildReply(req *dhcpv4.DHCPv4, mtype dhcpv4.MessageType, yiadd
 		}
 	}
 
+	if h.shouldSendOption125USP(req, meta) && strings.TrimSpace(h.Cfg.USPControllerURL) != "" {
+		opt125 := encodeTR369Option125(h.Cfg.USPControllerURL, h.Cfg.USPProvisioningCode, h.Cfg.USPControllerEID)
+		if len(opt125) > 0 {
+			resp.UpdateOption(dhcpv4.OptGeneric(dhcpv4.GenericOptionCode(125), opt125))
+		}
+	}
+
 	return resp, nil
 }
 
@@ -225,6 +237,23 @@ func (h *Handler) shouldSendOption43(vendorClass string) bool {
 		return true
 	}
 	return strings.Contains(strings.ToLower(vendorClass), "dslforum.org")
+}
+
+func (h *Handler) shouldSendOption125USP(req *dhcpv4.DHCPv4, meta ClientMeta) bool {
+	if !h.Cfg.USPDiscovery {
+		return false
+	}
+	if h.Cfg.USPDiscoveryAlways || meta.USPVendor {
+		return true
+	}
+	if prl := req.ParameterRequestList(); len(prl) > 0 {
+		for _, code := range prl {
+			if code == dhcpv4.GenericOptionCode(125) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // resolveDest determines the safe Windows UDP destination without relying on raw
@@ -264,10 +293,66 @@ func extractMeta(req *dhcpv4.DHCPv4) ClientMeta {
 	if cid := req.Options.Get(dhcpv4.OptionClientIdentifier); len(cid) > 0 {
 		m.ClientID = hex.EncodeToString(cid)
 	}
+	if opt124 := req.Options.Get(dhcpv4.GenericOptionCode(124)); len(opt124) > 0 {
+		if parseOption124USP(opt124) {
+			m.USPVendor = true
+		}
+	}
+	if strings.Contains(strings.ToLower(m.VendorClass), "usp") {
+		m.USPVendor = true
+	}
 	if opt125 := req.Options.Get(dhcpv4.GenericOptionCode(125)); len(opt125) > 0 {
 		m.OUI, m.Serial, m.ProductClass = parseOption125DSLForum(opt125)
 	}
 	return m
+}
+
+// encodeTR369Option125 encodes Broadband Forum Enterprise 3561 sub-options for TR-369 USP discovery:
+// sub-option 25 (Controller URL), optional sub-option 26 (Provisioning Code), optional sub-option 29 (Endpoint ID).
+func encodeTR369Option125(controllerURL, provCode, controllerEID string) []byte {
+	var sub []byte
+	appendTLV := func(code byte, val string) {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return
+		}
+		b := []byte(val)
+		if len(b) > 250 {
+			b = b[:250]
+		}
+		sub = append(sub, code, byte(len(b)))
+		sub = append(sub, b...)
+	}
+	appendTLV(25, controllerURL)
+	appendTLV(26, provCode)
+	appendTLV(29, controllerEID)
+	if len(sub) == 0 || len(sub) > 250 {
+		return nil
+	}
+	out := make([]byte, 5+len(sub))
+	binary.BigEndian.PutUint32(out[0:4], 3561)
+	out[4] = byte(len(sub))
+	copy(out[5:], sub)
+	return out
+}
+
+// parseOption124USP detects Broadband Forum Enterprise 3561 carrying "usp" in DHCP Option 124.
+func parseOption124USP(data []byte) bool {
+	pos := 0
+	for pos+5 <= len(data) {
+		ent := binary.BigEndian.Uint32(data[pos : pos+4])
+		dlen := int(data[pos+4])
+		pos += 5
+		if pos+dlen > len(data) {
+			break
+		}
+		block := string(data[pos : pos+dlen])
+		pos += dlen
+		if ent == 3561 && strings.Contains(strings.ToLower(block), "usp") {
+			return true
+		}
+	}
+	return false
 }
 
 // encodeTR069Option43 encodes TR-069 sub-option 1 (ACS URL) per Broadband Forum TR-069 Annex F.

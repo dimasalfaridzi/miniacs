@@ -203,3 +203,61 @@ func TestLabNetAndDNSForwardValidation(t *testing.T) {
 		t.Fatal("expected error for invalid proxy target")
 	}
 }
+
+func TestUSPConfigDPAPIAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+
+	cfg := Default()
+	cfg.USP.Enabled = true
+	cfg.USP.WSAuthUser = "wsuser"
+	if err := cfg.USP.SetWSAuthPass("ws-secret-pass"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.USP.SetMQTTAuthPass("mqtt-secret-pass"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.USP.SetSTOMPAuthPass("stomp-secret-pass"); err != nil {
+		t.Fatal(err)
+	}
+	cfg.DHCP.USPDiscovery = true
+	cfg.DHCP.USPDiscoveryMTP = "mqtt"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid USP config, got %v", err)
+	}
+	if got := cfg.USPControllerURL("ws"); got != "ws://acs.miniacs.lab:8088/usp" {
+		t.Fatalf("unexpected WS URL: %s", got)
+	}
+	if got := cfg.USPControllerURL("mqtt"); got != "mqtt://acs.miniacs.lab:1883/usp/controller/miniacs" {
+		t.Fatalf("unexpected MQTT URL: %s", got)
+	}
+	cfg.USP.TLSEnabled = true
+	if got := cfg.USPControllerURL("ws"); got != "wss://acs.miniacs.lab:8088/usp" {
+		t.Fatalf("unexpected WSS URL: %s", got)
+	}
+
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	if strings.Contains(string(raw), "ws-secret-pass") || strings.Contains(string(raw), "mqtt-secret-pass") || strings.Contains(string(raw), "stomp-secret-pass") {
+		t.Fatalf("USP secret leaked into JSON:\n%s", string(raw))
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wp, _ := loaded.USP.WSAuthPass()
+	mp, _ := loaded.USP.MQTTAuthPass()
+	sp, _ := loaded.USP.STOMPAuthPass()
+	if wp != "ws-secret-pass" || mp != "mqtt-secret-pass" || sp != "stomp-secret-pass" {
+		t.Fatalf("USP secrets round-trip mismatch: %q %q %q", wp, mp, sp)
+	}
+
+	badTLS := Default()
+	badTLS.USP.TLSEnabled = true
+	badTLS.USP.TLSMode = "custom"
+	if err := badTLS.Validate(); err == nil {
+		t.Fatal("expected error when custom TLS enabled without cert path")
+	}
+}

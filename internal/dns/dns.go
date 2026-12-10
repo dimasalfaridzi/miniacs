@@ -45,7 +45,33 @@ type Options struct {
 	CatchAll       bool
 	ForwardEnabled bool
 	UpstreamServer string
+	USPDNSSD       *USPDNSSDConfig
 	Logger         *logging.Logger
+}
+
+// USPDNSSDConfig describes Unicast DNS-SD records advertised for TR-369 USP Controllers.
+type USPDNSSDConfig struct {
+	Enabled       bool
+	Domain        string
+	TargetHost    string
+	TargetIP      netip.Addr
+	ControllerEID string
+	TTL           uint32
+
+	WSEnabled bool
+	WSPort    int
+	WSPath    string
+	WSTLS     bool
+
+	MQTTEnabled bool
+	MQTTPort    int
+	MQTTTopic   string
+	MQTTTLS     bool
+
+	STOMPEnabled bool
+	STOMPPort    int
+	STOMPDest    string
+	STOMPTLS     bool
 }
 
 // Service serves local authoritative DNS responses on UDP and TCP for the isolated subnet.
@@ -53,6 +79,7 @@ type Service struct {
 	mu      sync.RWMutex
 	opts    Options
 	records map[string]RecordEntry // canonical lowercase FQDN -> RecordEntry
+	dnssd   *USPDNSSDConfig
 	udpSrv  *dns.Server
 	tcpSrv  *dns.Server
 	logs    []QueryLogEntry
@@ -77,7 +104,18 @@ func NewService(opts Options) *Service {
 		},
 	}
 	s.UpdateRecords(opts.ACSHostname, opts.ACSIP, opts.DefaultTTL, opts.Records)
+	if opts.USPDNSSD != nil {
+		s.UpdateUSPDNSSD(*opts.USPDNSSD)
+	}
 	return s
+}
+
+// UpdateUSPDNSSD updates live Unicast DNS-SD configuration for TR-369 Controller discovery.
+func (s *Service) UpdateUSPDNSSD(cfg USPDNSSDConfig) {
+	cp := cfg
+	s.mu.Lock()
+	s.dnssd = &cp
+	s.mu.Unlock()
 }
 
 func (s *Service) Name() string { return "DNS" }
@@ -265,6 +303,7 @@ func (s *Service) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	catchAll := s.opts.CatchAll
 	forwardEnabled := s.opts.ForwardEnabled
 	upstream := strings.TrimSpace(s.opts.UpstreamServer)
+	dnssdCfg := s.dnssd
 	catchAllIP := s.opts.ACSIP
 	if !catchAllIP.Is4() {
 		catchAllIP = s.opts.BindIP
@@ -276,42 +315,52 @@ func (s *Service) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	var resp *dns.Msg
 	var rcodeStr, ansSummary string
 
-	// Precedence: Local Records -> Catch-All -> Optional Upstream Forwarding -> NXDOMAIN/REFUSED.
-	known := false
-	if len(r.Question) > 0 {
-		fqdn := strings.ToLower(dns.Fqdn(r.Question[0].Name))
-		_, known = recs[fqdn]
-	}
-	if !known && !catchAll && forwardEnabled && upstream != "" && len(r.Question) > 0 {
-		if !strings.Contains(upstream, ":") {
-			upstream += ":53"
+	// Precedence: USP DNS-SD -> Local Records -> Catch-All -> Optional Upstream Forwarding -> NXDOMAIN/REFUSED.
+	if dnssdCfg != nil && dnssdCfg.Enabled {
+		if sdResp, sdRcode, sdAns, matched := BuildUSPDNSSDReply(r, *dnssdCfg); matched {
+			resp = sdResp
+			rcodeStr = sdRcode
+			ansSummary = sdAns
 		}
-		cli := &dns.Client{Net: "udp", Timeout: 2 * time.Second}
-		fwdResp, _, err := cli.Exchange(r, upstream)
-		if err != nil {
-			resp = new(dns.Msg)
-			resp.SetRcode(r, dns.RcodeServerFailure)
-			rcodeStr = dns.RcodeToString[resp.Rcode]
-			ansSummary = "forward error"
-		} else {
-			resp = fwdResp
-			rcodeStr = dns.RcodeToString[resp.Rcode]
-			var ans []string
-			for _, rr := range resp.Answer {
-				if aRec, ok := rr.(*dns.A); ok {
-					ans = append(ans, aRec.A.String())
+	}
+
+	if resp == nil {
+		known := false
+		if len(r.Question) > 0 {
+			fqdn := strings.ToLower(dns.Fqdn(r.Question[0].Name))
+			_, known = recs[fqdn]
+		}
+		if !known && !catchAll && forwardEnabled && upstream != "" && len(r.Question) > 0 {
+			if !strings.Contains(upstream, ":") {
+				upstream += ":53"
+			}
+			cli := &dns.Client{Net: "udp", Timeout: 2 * time.Second}
+			fwdResp, _, err := cli.Exchange(r, upstream)
+			if err != nil {
+				resp = new(dns.Msg)
+				resp.SetRcode(r, dns.RcodeServerFailure)
+				rcodeStr = dns.RcodeToString[resp.Rcode]
+				ansSummary = "forward error"
+			} else {
+				resp = fwdResp
+				rcodeStr = dns.RcodeToString[resp.Rcode]
+				var ans []string
+				for _, rr := range resp.Answer {
+					if aRec, ok := rr.(*dns.A); ok {
+						ans = append(ans, aRec.A.String())
+					} else {
+						ans = append(ans, rr.Header().Name)
+					}
+				}
+				if len(ans) > 0 {
+					ansSummary = strings.Join(ans, ", ") + " (forwarded)"
 				} else {
-					ans = append(ans, rr.Header().Name)
+					ansSummary = "(forwarded empty)"
 				}
 			}
-			if len(ans) > 0 {
-				ansSummary = strings.Join(ans, ", ") + " (forwarded)"
-			} else {
-				ansSummary = "(forwarded empty)"
-			}
+		} else {
+			resp, rcodeStr, ansSummary = BuildReplyWithCatchAll(r, recs, refuse, catchAll, catchAllIP, ttl)
 		}
-	} else {
-		resp, rcodeStr, ansSummary = BuildReplyWithCatchAll(r, recs, refuse, catchAll, catchAllIP, ttl)
 	}
 
 	if err := w.WriteMsg(resp); err != nil && s.opts.Logger != nil {
@@ -427,4 +476,135 @@ func BuildReplyWithCatchAll(req *dns.Msg, records map[string]RecordEntry, refuse
 	}
 
 	return resp, dns.RcodeToString[resp.Rcode], ansSummary
+}
+
+// BuildUSPDNSSDReply builds PTR/SRV/TXT DNS-SD replies for TR-369 USP Controllers
+// (_usp-ctr-ws._tcp, _usp-ctr-mqtt._tcp, _usp-ctr-stomp._tcp) under configured domain or .local.
+func BuildUSPDNSSDReply(req *dns.Msg, cfg USPDNSSDConfig) (*dns.Msg, string, string, bool) {
+	if !cfg.Enabled || len(req.Question) == 0 {
+		return nil, "", "", false
+	}
+	q := req.Question[0]
+	qname := strings.ToLower(dns.Fqdn(q.Name))
+
+	type svcSpec struct {
+		svcLabel string
+		port     uint16
+		path     string
+		tls      bool
+	}
+	var specs []svcSpec
+	if cfg.WSEnabled && cfg.WSPort > 0 {
+		p := strings.TrimSpace(cfg.WSPath)
+		if p == "" {
+			p = "/usp"
+		}
+		specs = append(specs, svcSpec{svcLabel: "_usp-ctr-ws._tcp.", port: uint16(cfg.WSPort), path: p, tls: cfg.WSTLS})
+	}
+	if cfg.MQTTEnabled && cfg.MQTTPort > 0 {
+		specs = append(specs, svcSpec{svcLabel: "_usp-ctr-mqtt._tcp.", port: uint16(cfg.MQTTPort), path: strings.TrimSpace(cfg.MQTTTopic), tls: cfg.MQTTTLS})
+	}
+	if cfg.STOMPEnabled && cfg.STOMPPort > 0 {
+		specs = append(specs, svcSpec{svcLabel: "_usp-ctr-stomp._tcp.", port: uint16(cfg.STOMPPort), path: strings.TrimSpace(cfg.STOMPDest), tls: cfg.STOMPTLS})
+	}
+	if len(specs) == 0 {
+		return nil, "", "", false
+	}
+
+	domains := []string{"local."}
+	if d := strings.TrimSpace(strings.ToLower(cfg.Domain)); d != "" {
+		dfqdn := dns.Fqdn(d)
+		if dfqdn != "local." {
+			domains = append([]string{dfqdn}, domains...)
+		}
+	}
+
+	ttl := cfg.TTL
+	if ttl == 0 {
+		ttl = 60
+	}
+	targetHost := strings.TrimSpace(cfg.TargetHost)
+	if targetHost == "" {
+		targetHost = "acs.miniacs.lab."
+	}
+	targetHost = strings.ToLower(dns.Fqdn(targetHost))
+
+	for _, dom := range domains {
+		for _, sp := range specs {
+			svcFQDN := sp.svcLabel + dom
+			instFQDN := "miniacs." + svcFQDN
+
+			encrypt := "0"
+			if sp.tls {
+				encrypt = "1"
+			}
+			txtVals := []string{
+				"path=" + sp.path,
+				"name=" + strings.TrimSpace(cfg.ControllerEID),
+				"subtype=controller",
+				"encrypt=" + encrypt,
+			}
+
+			srvRR := &dns.SRV{
+				Hdr:      dns.RR_Header{Name: instFQDN, Rrtype: dns.TypeSRV, Class: dns.ClassINET, Ttl: ttl},
+				Priority: 0,
+				Weight:   0,
+				Port:     sp.port,
+				Target:   targetHost,
+			}
+			txtRR := &dns.TXT{
+				Hdr: dns.RR_Header{Name: instFQDN, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: ttl},
+				Txt: txtVals,
+			}
+			var aRR *dns.A
+			if cfg.TargetIP.Is4() {
+				aRR = &dns.A{
+					Hdr: dns.RR_Header{Name: targetHost, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl},
+					A:   net.IP(cfg.TargetIP.AsSlice()),
+				}
+			}
+
+			if qname == svcFQDN && (q.Qtype == dns.TypePTR || q.Qtype == dns.TypeANY) {
+				resp := new(dns.Msg)
+				resp.SetReply(req)
+				resp.Authoritative = true
+				resp.Rcode = dns.RcodeSuccess
+				resp.Answer = append(resp.Answer, &dns.PTR{
+					Hdr: dns.RR_Header{Name: svcFQDN, Rrtype: dns.TypePTR, Class: dns.ClassINET, Ttl: ttl},
+					Ptr: instFQDN,
+				})
+				resp.Extra = append(resp.Extra, srvRR, txtRR)
+				if aRR != nil {
+					resp.Extra = append(resp.Extra, aRR)
+				}
+				return resp, dns.RcodeToString[resp.Rcode], instFQDN + " (DNS-SD PTR)", true
+			}
+
+			if qname == instFQDN {
+				resp := new(dns.Msg)
+				resp.SetReply(req)
+				resp.Authoritative = true
+				resp.Rcode = dns.RcodeSuccess
+				switch q.Qtype {
+				case dns.TypeSRV:
+					resp.Answer = append(resp.Answer, srvRR)
+					resp.Extra = append(resp.Extra, txtRR)
+					if aRR != nil {
+						resp.Extra = append(resp.Extra, aRR)
+					}
+					return resp, dns.RcodeToString[resp.Rcode], fmt.Sprintf("%s:%d (DNS-SD SRV)", targetHost, sp.port), true
+				case dns.TypeTXT:
+					resp.Answer = append(resp.Answer, txtRR)
+					return resp, dns.RcodeToString[resp.Rcode], strings.Join(txtVals, " "), true
+				case dns.TypeANY:
+					resp.Answer = append(resp.Answer, srvRR, txtRR)
+					if aRR != nil {
+						resp.Extra = append(resp.Extra, aRR)
+					}
+					return resp, dns.RcodeToString[resp.Rcode], instFQDN + " (DNS-SD ANY)", true
+				}
+			}
+		}
+	}
+	return nil, "", "", false
 }

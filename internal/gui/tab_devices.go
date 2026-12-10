@@ -61,6 +61,7 @@ type devicesTab struct {
 	wsLblPending      *widget.Label
 	wsLblIdentity     *widget.Label
 	wsBtnHeaderSummon *widget.Button
+	wsBtnTR469Check   *widget.Button
 
 	wsSearchEntry   *widget.Entry
 	wsLblParamCount *widget.Label
@@ -69,22 +70,33 @@ type devicesTab struct {
 	wsChkNextLevel  *widget.Check
 	wsParamTable    *widget.Table
 
+	wsCRCard          *widget.Card
 	wsCRURL           *widget.Entry
 	wsCRUser          *widget.Entry
 	wsCRPass          *widget.Entry
 	wsLblCredSource   *widget.Label
 	wsBtnSummonAction *widget.Button
-	wsTaskTable       *widget.Table
-	wsBtnRetryTask    *widget.Button
-	wsBtnCancelTask   *widget.Button
-	wsOverviewEntry   *widget.Entry
+
+	wsUSPCard        *widget.Card
+	wsUSPEID         *widget.Entry
+	wsUSPMTP         *widget.Entry
+	wsUSPVer         *widget.Entry
+	wsUSPCmdSel      *widget.Select
+	wsUSPCmdEntry    *widget.Entry
+	wsUSPArgsEntry   *widget.Entry
+	wsBtnTR469Action *widget.Button
+
+	wsTaskTable     *widget.Table
+	wsBtnRetryTask  *widget.Button
+	wsBtnCancelTask *widget.Button
+	wsOverviewEntry *widget.Entry
 }
 
 func newDevicesTab(w fyne.Window, ctrl *app.Controller) *devicesTab {
 	t := &devicesTab{
 		w:             w,
 		ctrl:          ctrl,
-		sortCol:       7, // Last Seen descending by default
+		sortCol:       8, // Last Seen descending by default
 		sortDesc:      true,
 		wsSelectedRow: -1,
 		wsTaskSel:     -1,
@@ -98,8 +110,8 @@ func newDevicesTab(w fyne.Window, ctrl *app.Controller) *devicesTab {
 	})
 	t.chkReveal.SetChecked(ctrl.RevealSensitive())
 
-	headers := []string{"Manufacturer", "Product Class", "Serial Number", "OUI", "IP Address", "CWMP", "Last Inform Event", "Last Seen", "Provision Status"}
-	widths := []float32{110, 110, 120, 65, 110, 55, 145, 95, 160}
+	headers := []string{"Proto", "Manufacturer", "Product Class", "Serial / EID", "OUI", "IP Address", "Version", "Last Event", "Last Seen", "Provision Status"}
+	widths := []float32{80, 105, 105, 135, 65, 105, 55, 140, 85, 150}
 
 	t.table = widget.NewTableWithHeaders(
 		func() (int, int) {
@@ -117,24 +129,38 @@ func newDevicesTab(w fyne.Window, ctrl *app.Controller) *devicesTab {
 				return
 			}
 			d := t.devices[id.Row]
+			proto := d.Protocol
+			if proto == "" {
+				proto = device.ProtoCWMP
+			}
+			ver := d.CWMPVersion
+			if proto != device.ProtoCWMP && d.USPVersion != "" {
+				ver = d.USPVersion
+			}
+			idCol := d.SerialNumber
+			if idCol == "" && d.EndpointID != "" {
+				idCol = d.EndpointID
+			}
 			switch id.Col {
 			case 0:
-				lbl.SetText(d.Manufacturer)
+				lbl.SetText(proto)
 			case 1:
-				lbl.SetText(d.ProductClass)
+				lbl.SetText(d.Manufacturer)
 			case 2:
-				lbl.SetText(d.SerialNumber)
+				lbl.SetText(d.ProductClass)
 			case 3:
-				lbl.SetText(d.OUI)
+				lbl.SetText(idCol)
 			case 4:
-				lbl.SetText(d.IPAddress)
+				lbl.SetText(d.OUI)
 			case 5:
-				lbl.SetText(d.CWMPVersion)
+				lbl.SetText(d.IPAddress)
 			case 6:
-				lbl.SetText(d.LastEventSummary)
+				lbl.SetText(ver)
 			case 7:
-				lbl.SetText(d.LastSeen.Format("15:04:05"))
+				lbl.SetText(d.LastEventSummary)
 			case 8:
+				lbl.SetText(d.LastSeen.Format("15:04:05"))
+			case 9:
 				lbl.SetText(string(d.ProvisionStatus))
 			}
 		},
@@ -208,11 +234,16 @@ func (t *devicesTab) buildWorkspaceView() fyne.CanvasObject {
 	})
 	t.wsBtnHeaderSummon.Importance = widget.HighImportance
 
+	t.wsBtnTR469Check = widget.NewButton("TR-469 Check", func() {
+		t.runTR469QuickCheck()
+	})
+	t.wsBtnTR469Check.Hide()
+
 	t.wsLblIdentity = widget.NewLabel("-")
 	t.wsLblIdentity.Wrapping = fyne.TextWrapWord
 
 	headerBar := container.NewVBox(
-		toolbar(btnBack, t.wsLblKey, t.wsLblOnline, t.wsLblLastInform, t.wsLblPending, t.wsBtnHeaderSummon),
+		toolbar(btnBack, t.wsLblKey, t.wsLblOnline, t.wsLblLastInform, t.wsLblPending, t.wsBtnHeaderSummon, t.wsBtnTR469Check),
 		t.wsLblIdentity,
 		widget.NewSeparator(),
 	)
@@ -560,6 +591,83 @@ func (t *devicesTab) buildWorkspaceView() fyne.CanvasObject {
 		crNote,
 		toolbar(btnSaveCreds, btnPushCreds, t.wsBtnSummonAction),
 	))
+	t.wsCRCard = crCard
+
+	t.wsUSPEID = newReadOnlyEntry("-")
+	t.wsUSPMTP = newReadOnlyEntry("-")
+	t.wsUSPVer = newReadOnlyEntry("-")
+	t.wsUSPCmdEntry = widget.NewEntry()
+	t.wsUSPCmdEntry.SetPlaceHolder("Device.Reboot() or Device.DeviceInfo.X_PingTest()")
+	t.wsUSPCmdSel = widget.NewSelect([]string{"Device.Reboot()", "Device.FactoryReset()"}, func(sel string) {
+		if sel != "" {
+			t.wsUSPCmdEntry.SetText(sel)
+		}
+	})
+	t.wsUSPArgsEntry = widget.NewEntry()
+	t.wsUSPArgsEntry.SetPlaceHolder(`Optional args: key=val, k2=v2 OR {"Host":"8.8.8.8"}`)
+
+	btnRunOperate := widget.NewButton("Run USP Operate", func() {
+		if t.ctrl.Mode() != config.ModeProvisioning {
+			dialog.ShowInformation("Monitor Mode Active", "Switch to Provisioning mode on the Dashboard before running USP Operate commands.", t.w)
+			return
+		}
+		t.wsMu.RLock()
+		key := t.activeKey
+		t.wsMu.RUnlock()
+		cmd := strings.TrimSpace(t.wsUSPCmdEntry.Text)
+		if cmd == "" {
+			dialog.ShowError(fmt.Errorf("enter a USP Operate command path (for example Device.Reboot())"), t.w)
+			return
+		}
+		args, err := parseOperateArgs(t.wsUSPArgsEntry.Text)
+		if err != nil {
+			dialog.ShowError(err, t.w)
+			return
+		}
+		d := dialog.NewConfirm("Confirm USP Operate",
+			fmt.Sprintf("Send TR-369 Operate %q to %s?", cmd, key),
+			func(ok bool) {
+				if !ok {
+					return
+				}
+				go func() {
+					res, err := t.ctrl.ExecuteUSPOperate(context.Background(), key, cmd, args)
+					if err != nil {
+						dialog.ShowError(err, t.w)
+						return
+					}
+					msg := fmt.Sprintf("Command: %s\nCommandKey: %s", res.Command, res.CommandKey)
+					if res.AsyncPath != "" {
+						msg += "\nAsync Request Path: " + res.AsyncPath
+					}
+					if len(res.OutputArgs) > 0 {
+						rawOut, _ := json.MarshalIndent(res.OutputArgs, "", "  ")
+						msg += "\nOutput Args:\n" + string(rawOut)
+					}
+					dialog.ShowInformation("USP Operate Completed", msg, t.w)
+				}()
+			}, t.w)
+		sizedDialog(d, t.w, 460, 200)
+		d.Show()
+	})
+	btnRunOperate.Importance = widget.HighImportance
+
+	t.wsBtnTR469Action = widget.NewButton("Run TR-469 Quick Check", func() {
+		t.runTR469QuickCheck()
+	})
+
+	t.wsUSPCard = wrapCard("USP (TR-369) Session, Operate & TR-469 Check", container.NewVBox(
+		kvGrid([][2]fyne.CanvasObject{
+			{widget.NewLabel("Agent EndpointID:"), t.wsUSPEID},
+			{widget.NewLabel("Active MTP / Target:"), t.wsUSPMTP},
+			{widget.NewLabel("USP Protocol Version:"), t.wsUSPVer},
+			{widget.NewLabel("Discovered Commands:"), t.wsUSPCmdSel},
+			{widget.NewLabel("Command Path:"), t.wsUSPCmdEntry},
+			{widget.NewLabel("Input Arguments:"), t.wsUSPArgsEntry},
+		}),
+		toolbar(btnRunOperate, t.wsBtnTR469Action),
+	))
+	t.wsUSPCard.Hide()
 
 	btnReboot := widget.NewButton("Reboot", func() {
 		if t.ctrl.Mode() != config.ModeProvisioning {
@@ -725,7 +833,7 @@ func (t *devicesTab) buildWorkspaceView() fyne.CanvasObject {
 	})
 
 	actionsCard := wrapCard("Device Lifecycle & File Push", toolbar(btnReboot, btnFactoryReset, btnPushFile, btnExportParams, btnDeleteDevice))
-	connTabContent := container.NewVScroll(container.NewVBox(crCard, actionsCard))
+	connTabContent := container.NewVScroll(container.NewVBox(crCard, t.wsUSPCard, actionsCard))
 
 	// --- Tab 3: Tasks & Faults ---
 	t.wsTaskTable = simpleTable([]string{"Task ID", "Kind", "Status", "Retries", "Result"}, []float32{90, 130, 110, 55, 260}, func() [][]string {
@@ -876,21 +984,48 @@ func (t *devicesTab) syncWorkspace(dev device.Device, tasks []queue.Task, reveal
 
 	// Update GenieACS-style header
 	t.wsLblKey.SetText(dev.Key)
-	since := time.Since(dev.LastSeen)
-	if since <= 5*time.Minute {
-		t.wsLblOnline.SetText("● Online now")
+	isUSP := dev.Protocol != "" && dev.Protocol != device.ProtoCWMP
+	if isUSP {
+		if dev.Online {
+			t.wsLblOnline.SetText("● Online (" + dev.Protocol + ")")
+		} else {
+			t.wsLblOnline.SetText("○ Disconnected (" + dev.Protocol + ")")
+		}
+		t.wsLblLastInform.SetText("Last activity: " + dev.LastSeen.Format("2006-01-02 15:04:05"))
+		t.wsBtnHeaderSummon.Hide()
+		t.wsBtnTR469Check.Show()
+		t.wsCRCard.Hide()
+		t.wsUSPCard.Show()
+		t.wsUSPEID.SetText(dev.EndpointID)
+		t.wsUSPMTP.SetText(dev.Protocol + " | " + dev.MTPDetails)
+		t.wsUSPVer.SetText(dev.USPVersion)
+		opts := append([]string(nil), dev.SupportedCommands...)
+		if len(opts) == 0 {
+			opts = []string{"Device.Reboot()", "Device.FactoryReset()"}
+		}
+		t.wsUSPCmdSel.Options = opts
+		t.wsUSPCmdSel.Refresh()
 	} else {
-		t.wsLblOnline.SetText(fmt.Sprintf("○ Last inform %d min ago", int(since.Minutes())))
+		since := time.Since(dev.LastSeen)
+		if since <= 5*time.Minute {
+			t.wsLblOnline.SetText("● Online now")
+		} else {
+			t.wsLblOnline.SetText(fmt.Sprintf("○ Last inform %d min ago", int(since.Minutes())))
+		}
+		t.wsLblLastInform.SetText("Last inform: " + dev.LastSeen.Format("2006-01-02 15:04:05"))
+		t.wsBtnHeaderSummon.Show()
+		t.wsBtnTR469Check.Hide()
+		t.wsUSPCard.Hide()
+		t.wsCRCard.Show()
+		if dev.ConnectionRequestURL == "" {
+			t.wsBtnHeaderSummon.Disable()
+			t.wsBtnSummonAction.Disable()
+		} else {
+			t.wsBtnHeaderSummon.Enable()
+			t.wsBtnSummonAction.Enable()
+		}
 	}
-	t.wsLblLastInform.SetText("Last inform: " + dev.LastSeen.Format("2006-01-02 15:04:05"))
 	t.wsLblPending.SetText(fmt.Sprintf("Pending: %d", pending))
-	if dev.ConnectionRequestURL == "" {
-		t.wsBtnHeaderSummon.Disable()
-		t.wsBtnSummonAction.Disable()
-	} else {
-		t.wsBtnHeaderSummon.Enable()
-		t.wsBtnSummonAction.Enable()
-	}
 
 	t.wsLblIdentity.SetText(fmt.Sprintf(
 		"%s | %s | OUI %s | SN %s | %s | IP %s | %s",
@@ -982,6 +1117,67 @@ func (t *devicesTab) rebuildFilteredParams() {
 	}
 	t.wsMu.Unlock()
 	t.wsLblParamCount.SetText(fmt.Sprintf("%d / %d", len(out), len(all)))
+}
+
+func (t *devicesTab) runTR469QuickCheck() {
+	t.wsMu.RLock()
+	key := t.activeKey
+	t.wsMu.RUnlock()
+	if key == "" {
+		return
+	}
+	t.ctrl.Notify("Running TR-469 Quick Check on " + key + "...")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		rep, err := t.ctrl.RunTR469Check(ctx, key)
+		if err != nil {
+			dialog.ShowError(err, t.w)
+			return
+		}
+		var sb strings.Builder
+		sb.WriteString(fmt.Sprintf("EndpointID: %s (%s)\n", rep.EndpointID, rep.Protocol))
+		sb.WriteString(fmt.Sprintf("Summary: %d PASS, %d FAIL, %d SKIP (elapsed %s)\n\n",
+			rep.Passed, rep.Failed, rep.Skipped, rep.FinishedAt.Sub(rep.StartedAt).Round(time.Millisecond)))
+		for _, it := range rep.Items {
+			sb.WriteString(fmt.Sprintf("[%s] %s — %s (%s)\n    %s\n\n",
+				it.Status, it.ID, it.Name, it.Duration.Round(time.Millisecond), it.Detail))
+		}
+		out := widget.NewMultiLineEntry()
+		out.SetText(sb.String())
+		out.Disable()
+		out.Wrapping = fyne.TextWrapWord
+		d := dialog.NewCustom("TR-469 Quick Check Report", "Close", container.NewVScroll(out), t.w)
+		sizedDialog(d, t.w, 640, 440)
+		d.Show()
+	}()
+}
+
+func parseOperateArgs(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(raw, "{") {
+		var m map[string]string
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			return nil, fmt.Errorf("invalid JSON args: %w", err)
+		}
+		return m, nil
+	}
+	out := make(map[string]string)
+	for _, tok := range strings.Split(raw, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		eq := strings.IndexByte(tok, '=')
+		if eq <= 0 {
+			return nil, fmt.Errorf("invalid key=value argument %q", tok)
+		}
+		out[strings.TrimSpace(tok[:eq])] = strings.TrimSpace(tok[eq+1:])
+	}
+	return out, nil
 }
 
 func (t *devicesTab) summonActiveDevice(user, pass string) {
@@ -1170,22 +1366,24 @@ func (t *devicesTab) sortDevices() {
 		var less bool
 		switch t.sortCol {
 		case 0:
-			less = a.Manufacturer < b.Manufacturer
+			less = a.Protocol < b.Protocol
 		case 1:
-			less = a.ProductClass < b.ProductClass
+			less = a.Manufacturer < b.Manufacturer
 		case 2:
-			less = a.SerialNumber < b.SerialNumber
+			less = a.ProductClass < b.ProductClass
 		case 3:
-			less = a.OUI < b.OUI
+			less = a.SerialNumber < b.SerialNumber
 		case 4:
-			less = a.IPAddress < b.IPAddress
+			less = a.OUI < b.OUI
 		case 5:
-			less = a.CWMPVersion < b.CWMPVersion
+			less = a.IPAddress < b.IPAddress
 		case 6:
-			less = a.LastEventSummary < b.LastEventSummary
+			less = a.CWMPVersion < b.CWMPVersion
 		case 7:
-			less = a.LastSeen.Before(b.LastSeen)
+			less = a.LastEventSummary < b.LastEventSummary
 		case 8:
+			less = a.LastSeen.Before(b.LastSeen)
+		case 9:
 			less = string(a.ProvisionStatus) < string(b.ProvisionStatus)
 		default:
 			less = a.Key < b.Key
@@ -1198,6 +1396,22 @@ func (t *devicesTab) sortDevices() {
 }
 
 func formatDeviceSummary(d device.Device) string {
+	proto := d.Protocol
+	if proto == "" {
+		proto = device.ProtoCWMP
+	}
+	if proto != device.ProtoCWMP {
+		return fmt.Sprintf(
+			"Device Key / EndpointID: %s\nProtocol: %s (USP %s) | Online: %v | MTP: %s\nManufacturer: %s (OUI: %s) | Product Class: %s | Serial: %s\nData Model: %s | IP: %s\nHardware: %s | Software: %s\nSupported Commands: %s\nFirst Seen: %s | Last Activity: %s | Events: %s\nProvisioning Status: %s (%s)",
+			d.Key, proto, d.USPVersion, d.Online, d.MTPDetails,
+			d.Manufacturer, d.OUI, d.ProductClass, d.SerialNumber,
+			d.DataModel, d.IPAddress,
+			d.HardwareVersion, d.SoftwareVersion,
+			strings.Join(d.SupportedCommands, ", "),
+			d.FirstSeen.Format("2006-01-02 15:04:05"), d.LastSeen.Format("2006-01-02 15:04:05"),
+			d.LastEventSummary, d.ProvisionStatus, d.ProvisionNote,
+		)
+	}
 	var evLines []string
 	for _, ev := range d.LastEvents {
 		evLines = append(evLines, fmt.Sprintf("%s (%s)", ev, cwmp.DescribeEventCode(ev)))
@@ -1207,7 +1421,7 @@ func formatDeviceSummary(d device.Device) string {
 		crURL = "(not reported)"
 	}
 	return fmt.Sprintf(
-		"Device Key: %s\nManufacturer: %s (OUI: %s) | Product Class: %s | Serial: %s\nData Model: %s | CWMP: %s (%s) | IP: %s\nHardware: %s | Software: %s | ProvisioningCode: %s\nConnectionRequestURL: %s\nInform Count: %d | First Seen: %s | Last Seen: %s\nLast Events: %s\nProvisioning Status: %s (%s)",
+		"Device Key: %s\nProtocol: CWMP | Manufacturer: %s (OUI: %s) | Product Class: %s | Serial: %s\nData Model: %s | CWMP: %s (%s) | IP: %s\nHardware: %s | Software: %s | ProvisioningCode: %s\nConnectionRequestURL: %s\nInform Count: %d | First Seen: %s | Last Seen: %s\nLast Events: %s\nProvisioning Status: %s (%s)",
 		d.Key, d.Manufacturer, d.OUI, d.ProductClass, d.SerialNumber,
 		d.DataModel, d.CWMPVersion, d.CWMPNamespace, d.IPAddress,
 		d.HardwareVersion, d.SoftwareVersion, d.ProvisioningCode, crURL,

@@ -59,6 +59,110 @@ type LabNetConfig struct {
 	ProxyRules   []ProxyRuleConfig `json:"proxy_rules,omitempty"`
 }
 
+// USPConfig configures the TR-369 USP Controller and Message Transfer Protocols
+// (WebSocket, built-in/external MQTT 3.1.1 & 5.0, STOMP 1.2) and optional TLS.
+type USPConfig struct {
+	Enabled              bool   `json:"enabled"`
+	ControllerEndpointID string `json:"controller_endpoint_id"`
+
+	WSEnabled       bool   `json:"ws_enabled"`
+	WSPort          int    `json:"ws_port"`
+	WSPath          string `json:"ws_path"`
+	WSAuthUser      string `json:"ws_auth_user,omitempty"`
+	WSAuthPassDPAPI string `json:"ws_auth_pass_dpapi,omitempty"`
+	wsAuthPassPlain string `json:"-"`
+
+	MQTTEnabled          bool   `json:"mqtt_enabled"`
+	MQTTPort             int    `json:"mqtt_port"`
+	MQTTUseExternal      bool   `json:"mqtt_use_external"`
+	MQTTExternalAddr     string `json:"mqtt_external_addr,omitempty"`
+	MQTTControllerTopic  string `json:"mqtt_controller_topic"`
+	MQTTAgentTopicPrefix string `json:"mqtt_agent_topic_prefix"`
+	MQTTAuthUser         string `json:"mqtt_auth_user,omitempty"`
+	MQTTAuthPassDPAPI    string `json:"mqtt_auth_pass_dpapi,omitempty"`
+	mqttAuthPassPlain    string `json:"-"`
+
+	STOMPEnabled         bool   `json:"stomp_enabled"`
+	STOMPPort            int    `json:"stomp_port"`
+	STOMPControllerDest  string `json:"stomp_controller_dest"`
+	STOMPAgentDestPrefix string `json:"stomp_agent_dest_prefix"`
+	STOMPAuthUser        string `json:"stomp_auth_user,omitempty"`
+	STOMPAuthPassDPAPI   string `json:"stomp_auth_pass_dpapi,omitempty"`
+	stompAuthPassPlain   string `json:"-"`
+
+	TLSEnabled           bool   `json:"tls_enabled"`
+	TLSMode              string `json:"tls_mode"` // "auto" or "custom"
+	TLSCertPath          string `json:"tls_cert_path,omitempty"`
+	TLSKeyPath           string `json:"tls_key_path,omitempty"`
+	TLSCAPath            string `json:"tls_ca_path,omitempty"`
+	TLSRequireClientCert bool   `json:"tls_require_client_cert"`
+
+	AutoDiscoverOnConnect bool `json:"auto_discover_on_connect"`
+}
+
+func setUSPSecret(plain string, dpapiDst *string, memDst *string) error {
+	*memDst = plain
+	if plain == "" {
+		*dpapiDst = ""
+		return nil
+	}
+	security.RegisterSecret(plain)
+	enc, err := security.ProtectString(plain)
+	if err != nil {
+		return err
+	}
+	*dpapiDst = enc
+	return nil
+}
+
+func getUSPSecret(dpapiSrc string, mem *string) (string, error) {
+	if *mem != "" {
+		return *mem, nil
+	}
+	if dpapiSrc == "" {
+		return "", nil
+	}
+	plain, err := security.UnprotectString(dpapiSrc)
+	if err != nil {
+		return "", err
+	}
+	*mem = plain
+	if plain != "" {
+		security.RegisterSecret(plain)
+	}
+	return plain, nil
+}
+
+// SetWSAuthPass sets and DPAPI-encrypts the optional WebSocket Basic Auth password.
+func (u *USPConfig) SetWSAuthPass(pass string) error {
+	return setUSPSecret(pass, &u.WSAuthPassDPAPI, &u.wsAuthPassPlain)
+}
+
+// WSAuthPass returns the decrypted WebSocket Basic Auth password.
+func (u *USPConfig) WSAuthPass() (string, error) {
+	return getUSPSecret(u.WSAuthPassDPAPI, &u.wsAuthPassPlain)
+}
+
+// SetMQTTAuthPass sets and DPAPI-encrypts the optional MQTT auth password.
+func (u *USPConfig) SetMQTTAuthPass(pass string) error {
+	return setUSPSecret(pass, &u.MQTTAuthPassDPAPI, &u.mqttAuthPassPlain)
+}
+
+// MQTTAuthPass returns the decrypted MQTT auth password.
+func (u *USPConfig) MQTTAuthPass() (string, error) {
+	return getUSPSecret(u.MQTTAuthPassDPAPI, &u.mqttAuthPassPlain)
+}
+
+// SetSTOMPAuthPass sets and DPAPI-encrypts the optional STOMP auth passcode.
+func (u *USPConfig) SetSTOMPAuthPass(pass string) error {
+	return setUSPSecret(pass, &u.STOMPAuthPassDPAPI, &u.stompAuthPassPlain)
+}
+
+// STOMPAuthPass returns the decrypted STOMP auth passcode.
+func (u *USPConfig) STOMPAuthPass() (string, error) {
+	return getUSPSecret(u.STOMPAuthPassDPAPI, &u.stompAuthPassPlain)
+}
+
 // Config holds persistent application configuration.
 type Config struct {
 	Network    NetworkConfig    `json:"network"`
@@ -67,6 +171,7 @@ type Config struct {
 	PortDetect PortDetectConfig `json:"port_detect"`
 	LabNet     LabNetConfig     `json:"lab_net"`
 	ACS        ACSConfig        `json:"acs"`
+	USP        USPConfig        `json:"usp"`
 	Queue      QueueConfig      `json:"queue"`
 	GUI        GUIConfig        `json:"gui"`
 	Logging    LoggingConfig    `json:"logging"`
@@ -83,15 +188,19 @@ type NetworkConfig struct {
 }
 
 type DHCPConfig struct {
-	Enabled            bool   `json:"enabled"`
-	PoolStart          string `json:"pool_start"`
-	PoolEnd            string `json:"pool_end"`
-	LeaseSeconds       int    `json:"lease_seconds"`
-	DomainName         string `json:"domain_name"`
-	AdvertiseRouter    bool   `json:"advertise_router"`
-	ACSDiscovery       bool   `json:"acs_discovery"`
-	ACSDiscoveryAlways bool   `json:"acs_discovery_always"`
-	UseDirectedBcast   bool   `json:"use_directed_broadcast"`
+	Enabled             bool   `json:"enabled"`
+	PoolStart           string `json:"pool_start"`
+	PoolEnd             string `json:"pool_end"`
+	LeaseSeconds        int    `json:"lease_seconds"`
+	DomainName          string `json:"domain_name"`
+	AdvertiseRouter     bool   `json:"advertise_router"`
+	ACSDiscovery        bool   `json:"acs_discovery"`
+	ACSDiscoveryAlways  bool   `json:"acs_discovery_always"`
+	USPDiscovery        bool   `json:"usp_discovery"`
+	USPDiscoveryAlways  bool   `json:"usp_discovery_always"`
+	USPDiscoveryMTP     string `json:"usp_discovery_mtp"`
+	USPProvisioningCode string `json:"usp_provisioning_code,omitempty"`
+	UseDirectedBcast    bool   `json:"use_directed_broadcast"`
 }
 
 type DNSRecord struct {
@@ -101,16 +210,17 @@ type DNSRecord struct {
 }
 
 type DNSConfig struct {
-	Enabled        bool        `json:"enabled"`
-	Port           int         `json:"port"`
-	ACSHostname    string      `json:"acs_hostname"`
-	DefaultTTL     uint32      `json:"default_ttl"`
-	DiagnosticMode bool        `json:"diagnostic_mode"`
-	RefuseUnknown  bool        `json:"refuse_unknown"`
-	CatchAll       bool        `json:"catch_all"`
-	ForwardEnabled bool        `json:"forward_enabled"`
-	UpstreamServer string      `json:"upstream_server"`
-	Records        []DNSRecord `json:"records"`
+	Enabled         bool        `json:"enabled"`
+	Port            int         `json:"port"`
+	ACSHostname     string      `json:"acs_hostname"`
+	DefaultTTL      uint32      `json:"default_ttl"`
+	DiagnosticMode  bool        `json:"diagnostic_mode"`
+	RefuseUnknown   bool        `json:"refuse_unknown"`
+	CatchAll        bool        `json:"catch_all"`
+	ForwardEnabled  bool        `json:"forward_enabled"`
+	UpstreamServer  string      `json:"upstream_server"`
+	USPDNSSDEnabled bool        `json:"usp_dnssd_enabled"`
+	Records         []DNSRecord `json:"records"`
 }
 
 // ConnReqCred stores per-device Connection Request credentials.
@@ -348,23 +458,27 @@ func Default() Config {
 			AdvertiseRouter:    false,
 			ACSDiscovery:       true,
 			ACSDiscoveryAlways: false,
+			USPDiscovery:       false,
+			USPDiscoveryAlways: false,
+			USPDiscoveryMTP:    "ws",
 		},
 		DNS: DNSConfig{
-			Enabled:        true,
-			Port:           53,
-			ACSHostname:    "acs.miniacs.lab",
-			DefaultTTL:     60,
-			DiagnosticMode: true,
-			CatchAll:       false,
-			ForwardEnabled: false,
-			UpstreamServer: "1.1.1.1:53",
+			Enabled:         true,
+			Port:            53,
+			ACSHostname:     "acs.miniacs.lab",
+			DefaultTTL:      60,
+			DiagnosticMode:  true,
+			CatchAll:        false,
+			ForwardEnabled:  false,
+			UpstreamServer:  "1.1.1.1:53",
+			USPDNSSDEnabled: true,
 		},
 		PortDetect: PortDetectConfig{
 			AutoStart:        false,
 			EnableRaw:        true,
 			OnlySubnet:       true,
 			EnableProbe:      true,
-			ProbePorts:       "80, 443, 7547, 8000-8010, 8080, 8081, 8443, 9090, 30005",
+			ProbePorts:       "80, 443, 1883, 7547, 8000-8010, 8080, 8081, 8088, 8443, 8883, 9090, 30005, 61613",
 			RespondHTTPCheck: false,
 			Verbose:          false,
 		},
@@ -386,6 +500,25 @@ func Default() Config {
 			AutoSummon:               true,
 			AutoDiscoverTree:         true,
 			AllowListEnabled:         false,
+		},
+		USP: USPConfig{
+			Enabled:               false,
+			ControllerEndpointID:  "proto::miniacs-controller",
+			WSEnabled:             true,
+			WSPort:                8088,
+			WSPath:                "/usp",
+			MQTTEnabled:           true,
+			MQTTPort:              1883,
+			MQTTUseExternal:       false,
+			MQTTControllerTopic:   "usp/controller/miniacs",
+			MQTTAgentTopicPrefix:  "usp/agent/",
+			STOMPEnabled:          false,
+			STOMPPort:             61613,
+			STOMPControllerDest:   "/queue/usp/controller/miniacs",
+			STOMPAgentDestPrefix:  "/queue/usp/agent/",
+			TLSEnabled:            false,
+			TLSMode:               "auto",
+			AutoDiscoverOnConnect: true,
 		},
 		Queue: QueueConfig{
 			ExpirationMinutes: 60,
@@ -443,6 +576,9 @@ func Load(path string) (Config, error) {
 	for k := range cfg.ACS.ConnReqCreds {
 		_, _, _ = cfg.ACS.DeviceConnReq(k)
 	}
+	_, _ = cfg.USP.WSAuthPass()
+	_, _ = cfg.USP.MQTTAuthPass()
+	_, _ = cfg.USP.STOMPAuthPass()
 	for i := range cfg.Profiles {
 		_, _ = cfg.Profiles[i].GetPassword()
 	}
@@ -502,6 +638,48 @@ func (c Config) ACSURL() string {
 		p = "/" + p
 	}
 	return fmt.Sprintf("http://%s:%d%s", host, c.ACS.Port, p)
+}
+
+// USPControllerURL returns the local or external USP Controller URL advertised via DHCP Option 125
+// for the given MTP ("ws", "mqtt", or "stomp").
+func (c Config) USPControllerURL(mtp string) string {
+	host := strings.TrimSpace(c.DNS.ACSHostname)
+	if !c.DNS.Enabled || host == "" {
+		host = c.EffectiveBindIP()
+	}
+	switch strings.ToLower(strings.TrimSpace(mtp)) {
+	case "mqtt":
+		scheme := "mqtt"
+		if c.USP.TLSEnabled {
+			scheme = "mqtts"
+		}
+		if c.USP.MQTTUseExternal && strings.TrimSpace(c.USP.MQTTExternalAddr) != "" {
+			topic := strings.TrimPrefix(strings.TrimSpace(c.USP.MQTTControllerTopic), "/")
+			return fmt.Sprintf("%s://%s/%s", scheme, strings.TrimSpace(c.USP.MQTTExternalAddr), topic)
+		}
+		topic := strings.TrimPrefix(strings.TrimSpace(c.USP.MQTTControllerTopic), "/")
+		return fmt.Sprintf("%s://%s:%d/%s", scheme, host, c.USP.MQTTPort, topic)
+	case "stomp":
+		scheme := "stomp"
+		if c.USP.TLSEnabled {
+			scheme = "stomp+tls"
+		}
+		dest := strings.TrimSpace(c.USP.STOMPControllerDest)
+		if !strings.HasPrefix(dest, "/") {
+			dest = "/" + dest
+		}
+		return fmt.Sprintf("%s://%s:%d%s", scheme, host, c.USP.STOMPPort, dest)
+	default:
+		scheme := "ws"
+		if c.USP.TLSEnabled {
+			scheme = "wss"
+		}
+		p := strings.TrimSpace(c.USP.WSPath)
+		if p == "" || !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		return fmt.Sprintf("%s://%s:%d%s", scheme, host, c.USP.WSPort, p)
+	}
 }
 
 // EffectiveBindIP returns 127.0.0.1 when Loopback test mode is selected, otherwise LocalIP.
@@ -643,6 +821,46 @@ func (c Config) Validate() error {
 	}
 	if c.Queue.MaxRetries < 0 || c.Queue.MaxRetries > 20 {
 		errs = append(errs, "queue max retries must be between 0 and 20")
+	}
+
+	switch strings.ToLower(strings.TrimSpace(c.DHCP.USPDiscoveryMTP)) {
+	case "", "ws", "mqtt", "stomp":
+	default:
+		errs = append(errs, fmt.Sprintf("invalid DHCP USP discovery MTP %q (must be ws, mqtt, or stomp)", c.DHCP.USPDiscoveryMTP))
+	}
+
+	if strings.TrimSpace(c.USP.ControllerEndpointID) == "" {
+		errs = append(errs, "USP controller endpoint ID cannot be empty")
+	}
+	if c.USP.WSPort < 1 || c.USP.WSPort > 65535 {
+		errs = append(errs, "USP WebSocket port must be between 1 and 65535")
+	}
+	if p := strings.TrimSpace(c.USP.WSPath); p == "" || !strings.HasPrefix(p, "/") {
+		errs = append(errs, "USP WebSocket path must start with '/'")
+	}
+	if c.USP.MQTTPort < 1 || c.USP.MQTTPort > 65535 {
+		errs = append(errs, "USP MQTT port must be between 1 and 65535")
+	}
+	if c.USP.MQTTUseExternal && strings.TrimSpace(c.USP.MQTTExternalAddr) == "" {
+		errs = append(errs, "USP external MQTT broker address required when external broker mode is enabled")
+	}
+	if strings.TrimSpace(c.USP.MQTTControllerTopic) == "" {
+		errs = append(errs, "USP MQTT controller topic cannot be empty")
+	}
+	if c.USP.STOMPPort < 1 || c.USP.STOMPPort > 65535 {
+		errs = append(errs, "USP STOMP port must be between 1 and 65535")
+	}
+	if strings.TrimSpace(c.USP.STOMPControllerDest) == "" {
+		errs = append(errs, "USP STOMP controller destination cannot be empty")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.USP.TLSMode)) {
+	case "", "auto":
+	case "custom":
+		if c.USP.TLSEnabled && strings.TrimSpace(c.USP.TLSCertPath) == "" {
+			errs = append(errs, "USP TLS custom certificate path is required when custom TLS mode is enabled")
+		}
+	default:
+		errs = append(errs, fmt.Sprintf("invalid USP TLS mode %q (must be auto or custom)", c.USP.TLSMode))
 	}
 
 	for i, prof := range c.Profiles {

@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.6.0-win7] - 2026-12-11
+
+### Added
+- **Lab WAN Simulation & Selective Passthrough (`internal/labnet`, `internal/gui/tab_labnet.go`)**:
+  - **Local NTP Server (`UDP 123`)**: Answers offline CPE NTP/SNTP clock requests (`LOCL`, Stratum 2) using the host PC clock so CPEs with stale clocks pass TLS/CWMP time checks without internet access.
+  - **Offline ICMP Ping Responder (lazy-loaded Npcap)**: Dynamically loads `wpcap.dll` when installed (zero compile-time dependency; `MiniACS.exe` stays 100% portable without Npcap) and replies on the isolated adapter to external ping targets (default `8.8.8.8, 1.1.1.1`, or empty for any external IPv4).
+  - **Selective TCP Passthrough Proxy**: Opt-in per-port forwarder (`Listen Port` -> remote `host:port`) strictly from the isolated lab subnet through the host network stack (e.g., bridging port `7547` to a remote GenieACS server without full OS NAT).
+  - **Scoped LabNet Firewall Rules (`internal/network`)**: Creates/removes temporary `MiniACS-Temp-ICMP`, `MiniACS-Temp-NTP`, and `MiniACS-Temp-Proxy` rules tracked in `recovery.json`.
+- **Enhanced Port Detector, CWMP Diagnostics & Optional DNS Forwarding**:
+  - Added **ICMP Echo Request** detection to `ParseIPv4Packet` / Raw Sniffer and **Reply 200/204 to HTTP GET checks on probes** toggle in **Port Detector**.
+  - Added optional **Upstream DNS Forwarding** (`1.1.1.1:53` configurable, OFF by default) in **DNS** (`local records -> Catch-All -> Forward -> NXDOMAIN/REFUSED`).
+  - Added HTTP `404`/`405` request logging in `cwmp.Server` (`internal/cwmp/server.go`).
+
 ## [1.5.1-win7] - 2026-12-10
 
 ### Added & Fixed

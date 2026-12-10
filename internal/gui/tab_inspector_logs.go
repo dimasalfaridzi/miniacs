@@ -165,7 +165,7 @@ func newLogsTab(w fyne.Window, ctrl *app.Controller) *logsTab {
 	t.moduleSel = widget.NewSelect([]string{
 		"ALL", logging.ModAPP, logging.ModNETWORK, logging.ModDHCP, logging.ModDNS,
 		logging.ModHTTP, logging.ModCWMP, logging.ModSESSION, logging.ModPROVISION,
-		logging.ModQUEUE, logging.ModSECURITY, logging.ModDETECT,
+		logging.ModQUEUE, logging.ModSECURITY, logging.ModDETECT, logging.ModLABNET,
 	}, func(string) {
 		t.applyFilter()
 	})

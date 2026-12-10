@@ -16,6 +16,7 @@ import (
 	"miniacs/internal/device"
 	"miniacs/internal/dhcp"
 	"miniacs/internal/dns"
+	"miniacs/internal/labnet"
 	"miniacs/internal/logging"
 	"miniacs/internal/network"
 	"miniacs/internal/portdetect"
@@ -23,6 +24,20 @@ import (
 	"miniacs/internal/queue"
 	"miniacs/internal/security"
 )
+
+// LabNetStatus summarizes offline WAN simulation (NTP, Npcap ICMP ping responder) and TCP proxy status.
+type LabNetStatus struct {
+	Running          bool
+	NpcapAvailable   bool
+	NTPState         string
+	NTPReplies       uint64
+	ICMPState        string
+	ICMPReplies      uint64
+	ICMPLastTarget   string
+	ProxyState       string
+	ProxyRulesActive int
+	ProxyConns       uint64
+}
 
 // DashboardSnapshot holds thread-safe state snapshots rendered by the GUI ticker.
 type DashboardSnapshot struct {
@@ -38,6 +53,7 @@ type DashboardSnapshot struct {
 	PortDetectProgress portdetect.ProgressSnapshot
 	PortDetections     []portdetect.DetectedEntry
 	PortDetectLogs     []string
+	LabNet             LabNetStatus
 	ActiveSessions     int
 	Leases             []dhcp.Lease
 	DNSQueries         []dns.QueryLogEntry
@@ -73,6 +89,7 @@ type Controller struct {
 	queueLog        *logging.Logger
 	secLog          *logging.Logger
 	detectLog       *logging.Logger
+	labnetLog       *logging.Logger
 	configurator    *network.Configurator
 	adapters        []network.Adapter
 	registry        *device.Registry
@@ -87,6 +104,10 @@ type Controller struct {
 	acsSvc             *cwmp.Server
 	portSvc            *portdetect.Service
 	portFirewallActive bool
+	ntpSvc             *labnet.NTPServer
+	icmpSvc            *labnet.ICMPResponder
+	proxySvc           *labnet.TCPProxy
+	labnetFWActive     bool
 }
 
 // NewController initializes the application controller with loaded config and services.
@@ -108,6 +129,7 @@ func NewController(cfgPath string, cfg config.Config, logMgr *logging.Manager) *
 		queueLog:     logMgr.For(logging.ModQUEUE),
 		secLog:       logMgr.For(logging.ModSECURITY),
 		detectLog:    logMgr.For(logging.ModDETECT),
+		labnetLog:    logMgr.For(logging.ModLABNET),
 		configurator: network.NewConfigurator(),
 		registry:     device.NewRegistry(),
 		queue:        queue.NewQueue(),
@@ -417,6 +439,7 @@ func (c *Controller) SaveConfig(cfg config.Config) error {
 
 	if dnsSvc != nil {
 		dnsSvc.SetCatchAll(cfg.DNS.CatchAll)
+		dnsSvc.SetForwarding(cfg.DNS.ForwardEnabled, cfg.DNS.UpstreamServer)
 		if acsIP, err := netip.ParseAddr(cfg.EffectiveBindIP()); err == nil {
 			dnsSvc.UpdateRecords(cfg.DNS.ACSHostname, acsIP, cfg.DNS.DefaultTTL, toDNSRecords(cfg.DNS.Records))
 		}
@@ -557,6 +580,8 @@ func (c *Controller) StartServices(ctx context.Context) error {
 			DiagnosticMode: cfg.DNS.DiagnosticMode,
 			RefuseUnknown:  cfg.DNS.RefuseUnknown,
 			CatchAll:       cfg.DNS.CatchAll,
+			ForwardEnabled: cfg.DNS.ForwardEnabled,
+			UpstreamServer: cfg.DNS.UpstreamServer,
 			Logger:         c.dnsLog,
 		})
 		if err := dnsSvc.Start(ctx); err != nil {
@@ -613,6 +638,11 @@ func (c *Controller) StartServices(ctx context.Context) error {
 			c.detectLog.Warn("Port detector auto-start failed", "error", err)
 		}
 	}
+	if cfg.LabNet.AutoStart {
+		if err := c.StartLabNet(ctx); err != nil {
+			c.labnetLog.Warn("WAN & Proxy auto-start failed", "error", err)
+		}
+	}
 	return nil
 }
 
@@ -641,6 +671,19 @@ func (c *Controller) stopNetworkServicesLocked(ctx context.Context) {
 	if c.portFirewallActive {
 		_ = c.configurator.RemovePortDetectFirewallRule()
 		c.portFirewallActive = false
+	}
+	if c.ntpSvc != nil {
+		_ = c.ntpSvc.Stop(ctx)
+	}
+	if c.icmpSvc != nil {
+		_ = c.icmpSvc.Stop(ctx)
+	}
+	if c.proxySvc != nil {
+		_ = c.proxySvc.Stop(ctx)
+	}
+	if c.labnetFWActive {
+		_ = c.configurator.RemoveLabNetFirewallRules()
+		c.labnetFWActive = false
 	}
 	if c.dhcpSvc != nil {
 		_ = c.dhcpSvc.Stop(ctx)
@@ -692,16 +735,17 @@ func (c *Controller) StartPortDetector(ctx context.Context) error {
 	}
 
 	svc := portdetect.NewService(portdetect.Options{
-		BindIP:         bindIP,
-		SubnetPrefix:   subnetPrefix,
-		OnlySubnet:     cfg.PortDetect.OnlySubnet,
-		SkipProbePorts: skipProbe,
-		IgnoreRawPorts: ignoreRaw,
-		EnableRaw:      cfg.PortDetect.EnableRaw,
-		RawPortFilter:  cfg.PortDetect.RawPortFilter,
-		EnableProbe:    cfg.PortDetect.EnableProbe,
-		ProbePortSpec:  cfg.PortDetect.ProbePorts,
-		Verbose:        cfg.PortDetect.Verbose,
+		BindIP:           bindIP,
+		SubnetPrefix:     subnetPrefix,
+		OnlySubnet:       cfg.PortDetect.OnlySubnet,
+		SkipProbePorts:   skipProbe,
+		IgnoreRawPorts:   ignoreRaw,
+		EnableRaw:        cfg.PortDetect.EnableRaw,
+		RawPortFilter:    cfg.PortDetect.RawPortFilter,
+		EnableProbe:      cfg.PortDetect.EnableProbe,
+		ProbePortSpec:    cfg.PortDetect.ProbePorts,
+		RespondHTTPCheck: cfg.PortDetect.RespondHTTPCheck,
+		Verbose:          cfg.PortDetect.Verbose,
 		LookupRecentDNS: func(srcIP string, window time.Duration) string {
 			c.mu.RLock()
 			d := c.dnsSvc
@@ -817,6 +861,205 @@ func (c *Controller) SetPortDetectOnlySubnet(v bool) {
 	if svc != nil {
 		svc.SetOnlySubnet(v)
 	}
+}
+
+// SetPortDetectRespondHTTP updates HTTP 200/204 connectivity-check replies on any running Port Detector.
+func (c *Controller) SetPortDetectRespondHTTP(v bool) {
+	c.mu.RLock()
+	svc := c.portSvc
+	c.mu.RUnlock()
+	if svc != nil {
+		svc.SetRespondHTTPCheck(v)
+	}
+}
+
+// StartLabNet starts enabled WAN simulation services (Local NTP, Npcap ICMP Ping Responder)
+// and selective TCP proxy rules strictly on the isolated provisioning interface.
+func (c *Controller) StartLabNet(ctx context.Context) error {
+	c.mu.RLock()
+	ntpCur, icmpCur, proxyCur := c.ntpSvc, c.icmpSvc, c.proxySvc
+	adapters := append([]network.Adapter(nil), c.adapters...)
+	c.mu.RUnlock()
+	if (ntpCur != nil && isNTPRunning(ntpCur)) || (icmpCur != nil && isICMPRunning(icmpCur)) || (proxyCur != nil && isProxyRunning(proxyCur)) {
+		return errors.New("WAN & Proxy services are already running")
+	}
+
+	cfg := c.Config()
+	if !cfg.LabNet.NTPEnabled && !cfg.LabNet.ICMPEnabled && !cfg.LabNet.ProxyEnabled {
+		return errors.New("enable at least one service (Local NTP, ICMP Responder, or TCP Proxy)")
+	}
+	bindIP, err := netip.ParseAddr(cfg.EffectiveBindIP())
+	if err != nil || !bindIP.Is4() {
+		return fmt.Errorf("invalid bind IP %q", cfg.EffectiveBindIP())
+	}
+	isLoopback := cfg.Network.AdapterName == config.LoopbackAdapterName
+
+	var subnetPrefix netip.Prefix
+	if isLoopback {
+		subnetPrefix = netip.MustParsePrefix("127.0.0.0/8")
+	} else if plen, ok := config.ParseSubnetMask(cfg.Network.SubnetMask); ok {
+		subnetPrefix = netip.PrefixFrom(bindIP, plen).Masked()
+	}
+
+	adapterGUID := cfg.Network.AdapterGUID
+	for _, a := range adapters {
+		if a.Name == cfg.Network.AdapterName && a.GUID != "" {
+			adapterGUID = a.GUID
+			break
+		}
+	}
+
+	skipPorts := map[uint16]bool{}
+	if cfg.ACS.Enabled && cfg.ACS.Port > 0 && cfg.ACS.Port <= 65535 {
+		skipPorts[uint16(cfg.ACS.Port)] = true
+	}
+	if cfg.DNS.Enabled && cfg.DNS.Port > 0 && cfg.DNS.Port <= 65535 {
+		skipPorts[uint16(cfg.DNS.Port)] = true
+	}
+
+	var proxyRules []labnet.ProxyRule
+	var proxyPorts []uint16
+	if cfg.LabNet.ProxyEnabled {
+		for _, r := range cfg.LabNet.ProxyRules {
+			if !r.Enabled || r.ListenPort < 1 || r.ListenPort > 65535 || strings.TrimSpace(r.TargetAddr) == "" {
+				continue
+			}
+			p := uint16(r.ListenPort)
+			if skipPorts[p] {
+				continue
+			}
+			proxyRules = append(proxyRules, labnet.ProxyRule{
+				ListenPort: p,
+				TargetAddr: strings.TrimSpace(r.TargetAddr),
+				Enabled:    true,
+			})
+			proxyPorts = append(proxyPorts, p)
+		}
+	}
+
+	fwAdded := false
+	if !isLoopback && cfg.Network.CreateFirewallRules && c.configurator.IsElevated() {
+		ntpPort := 0
+		if cfg.LabNet.NTPEnabled {
+			ntpPort = cfg.LabNet.NTPPort
+		}
+		proxySpec := portdetect.FormatPortSpec(proxyPorts)
+		if fwErr := c.configurator.AddLabNetFirewallRules(cfg.Network.LocalIP, cfg.Network.SubnetMask, cfg.LabNet.ICMPEnabled, ntpPort, proxySpec); fwErr != nil {
+			c.labnetLog.Warn("Failed to add LabNet firewall rules", "error", fwErr)
+		} else {
+			fwAdded = true
+			c.labnetLog.Info("Added scoped LabNet firewall rules", "icmp", cfg.LabNet.ICMPEnabled, "ntp_port", ntpPort, "proxy_ports", proxySpec)
+		}
+	}
+
+	var ntpSvc *labnet.NTPServer
+	var icmpSvc *labnet.ICMPResponder
+	var proxySvc *labnet.TCPProxy
+	started := 0
+	var errs []string
+
+	if cfg.LabNet.NTPEnabled {
+		ntpSvc = labnet.NewNTPServer(labnet.NTPOptions{
+			BindIP: bindIP,
+			Port:   cfg.LabNet.NTPPort,
+			Logger: c.labnetLog,
+		})
+		if sErr := ntpSvc.Start(ctx); sErr != nil {
+			errs = append(errs, "NTP: "+sErr.Error())
+		} else {
+			started++
+		}
+	}
+
+	if cfg.LabNet.ICMPEnabled {
+		icmpSvc = labnet.NewICMPResponder(labnet.ICMPOptions{
+			AdapterGUID:  adapterGUID,
+			SubnetPrefix: subnetPrefix,
+			LocalIP:      bindIP,
+			TargetSpec:   cfg.LabNet.ICMPTargets,
+			Logger:       c.labnetLog,
+		})
+		if sErr := icmpSvc.Start(ctx); sErr != nil {
+			errs = append(errs, "ICMP: "+sErr.Error())
+		} else {
+			started++
+		}
+	}
+
+	if cfg.LabNet.ProxyEnabled {
+		proxySvc = labnet.NewTCPProxy(labnet.ProxyOptions{
+			BindIP:       bindIP,
+			SubnetPrefix: subnetPrefix,
+			SkipPorts:    skipPorts,
+			Rules:        proxyRules,
+			Logger:       c.labnetLog,
+		})
+		if sErr := proxySvc.Start(ctx); sErr != nil {
+			errs = append(errs, "Proxy: "+sErr.Error())
+		} else {
+			started++
+		}
+	}
+
+	if started == 0 {
+		if fwAdded {
+			_ = c.configurator.RemoveLabNetFirewallRules()
+		}
+		return errors.New(strings.Join(errs, "; "))
+	}
+
+	c.mu.Lock()
+	c.ntpSvc = ntpSvc
+	c.icmpSvc = icmpSvc
+	c.proxySvc = proxySvc
+	c.labnetFWActive = fwAdded
+	c.mu.Unlock()
+
+	if len(errs) > 0 {
+		c.Notify("WAN & Proxy partially started (" + strings.Join(errs, "; ") + ")")
+	} else {
+		c.Notify(fmt.Sprintf("WAN & Proxy started on %s (%d component(s))", bindIP, started))
+	}
+	return nil
+}
+
+// StopLabNet stops NTP, ICMP responder, and TCP proxy services and cleans up temporary firewall rules.
+func (c *Controller) StopLabNet(ctx context.Context) error {
+	c.mu.Lock()
+	ntpSvc, icmpSvc, proxySvc := c.ntpSvc, c.icmpSvc, c.proxySvc
+	fwActive := c.labnetFWActive
+	c.labnetFWActive = false
+	c.mu.Unlock()
+
+	if ntpSvc != nil {
+		_ = ntpSvc.Stop(ctx)
+	}
+	if icmpSvc != nil {
+		_ = icmpSvc.Stop(ctx)
+	}
+	if proxySvc != nil {
+		_ = proxySvc.Stop(ctx)
+	}
+	if fwActive {
+		_ = c.configurator.RemoveLabNetFirewallRules()
+	}
+	c.Notify("WAN & Proxy services stopped.")
+	return nil
+}
+
+func isNTPRunning(s *labnet.NTPServer) bool {
+	r, _, _, _ := s.Status()
+	return r
+}
+
+func isICMPRunning(s *labnet.ICMPResponder) bool {
+	r, _, _, _ := s.Status()
+	return r
+}
+
+func isProxyRunning(s *labnet.TCPProxy) bool {
+	r, _, _, _ := s.Status()
+	return r
 }
 
 // ApplyDetectedACSPort copies a detected destination port (and optional HTTP path) into ACS config.
@@ -1296,6 +1539,9 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 	dnsSvc := c.dnsSvc
 	acsSvc := c.acsSvc
 	portSvc := c.portSvc
+	ntpSvc := c.ntpSvc
+	icmpSvc := c.icmpSvc
+	proxySvc := c.proxySvc
 	c.mu.RUnlock()
 
 	dhcpSt := dhcp.StatusSnapshot{Name: "DHCP", State: dhcp.StateStopped}
@@ -1315,12 +1561,13 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 		acsSt = acsSvc.Status()
 	}
 	portProg := portdetect.ProgressSnapshot{
-		RawEnabled:   cfg.PortDetect.EnableRaw,
-		OnlySubnet:   cfg.PortDetect.OnlySubnet,
-		RawState:     "Stopped",
-		ProbeEnabled: cfg.PortDetect.EnableProbe,
-		ProbeState:   "Stopped",
-		Verbose:      cfg.PortDetect.Verbose,
+		RawEnabled:       cfg.PortDetect.EnableRaw,
+		OnlySubnet:       cfg.PortDetect.OnlySubnet,
+		RespondHTTPCheck: cfg.PortDetect.RespondHTTPCheck,
+		RawState:         "Stopped",
+		ProbeEnabled:     cfg.PortDetect.EnableProbe,
+		ProbeState:       "Stopped",
+		Verbose:          cfg.PortDetect.Verbose,
 	}
 	var portDets []portdetect.DetectedEntry
 	var portLogs []string
@@ -1328,6 +1575,41 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 		portProg = portSvc.Progress()
 		portDets = portSvc.Detections()
 		portLogs = portSvc.VerboseLogs()
+	}
+
+	lnStatus := LabNetStatus{
+		NpcapAvailable: labnet.NpcapAvailable(),
+		NTPState:       "Stopped",
+		ICMPState:      "Stopped",
+		ProxyState:     "Stopped",
+	}
+	if ntpSvc != nil {
+		run, addr, replies, errStr := ntpSvc.Status()
+		if run {
+			lnStatus.Running = true
+			lnStatus.NTPState = "Running (" + addr + ")"
+		} else if errStr != "" {
+			lnStatus.NTPState = "Error: " + errStr
+		}
+		lnStatus.NTPReplies = replies
+	}
+	if icmpSvc != nil {
+		run, st, replies, lastTgt := icmpSvc.Status()
+		if run {
+			lnStatus.Running = true
+		}
+		lnStatus.ICMPState = st
+		lnStatus.ICMPReplies = replies
+		lnStatus.ICMPLastTarget = lastTgt
+	}
+	if proxySvc != nil {
+		run, active, conns, st := proxySvc.Status()
+		if run {
+			lnStatus.Running = true
+		}
+		lnStatus.ProxyState = st
+		lnStatus.ProxyRulesActive = active
+		lnStatus.ProxyConns = conns
 	}
 
 	rec, _ := c.configurator.PendingRecovery()
@@ -1346,6 +1628,7 @@ func (c *Controller) Snapshot() DashboardSnapshot {
 		PortDetectProgress: portProg,
 		PortDetections:     portDets,
 		PortDetectLogs:     portLogs,
+		LabNet:             lnStatus,
 		ActiveSessions:     c.sessions.ActiveCount(),
 		Leases:             leases,
 		DNSQueries:         dnsQueries,

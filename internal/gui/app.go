@@ -133,6 +133,7 @@ func BuildMainUI(a fyne.App, w fyne.Window, ctrl *app.Controller, th *compactThe
 	dhcpTab := newDHCPTab(w, ctrl)
 	dnsTab := newDNSTab(w, ctrl)
 	portTab := newPortDetectTab(w, ctrl)
+	labnetTab := newLabNetTab(w, ctrl)
 	devTab := newDevicesTab(w, ctrl)
 	provTab := newProvisioningTab(w, ctrl)
 	inspTab := newInspectorTab(a, w, ctrl)
@@ -145,6 +146,7 @@ func BuildMainUI(a fyne.App, w fyne.Window, ctrl *app.Controller, th *compactThe
 		container.NewTabItem("DHCP", dhcpTab.root),
 		container.NewTabItem("DNS", dnsTab.root),
 		container.NewTabItem("Port Detector", portTab.root),
+		container.NewTabItem("WAN & Proxy", labnetTab.root),
 		container.NewTabItem("Devices", devTab.root),
 		container.NewTabItem("Provisioning", provTab.root),
 		container.NewTabItem("CWMP Inspector", inspTab.root),
@@ -153,7 +155,7 @@ func BuildMainUI(a fyne.App, w fyne.Window, ctrl *app.Controller, th *compactThe
 	)
 	tabs.SetTabLocation(container.TabLocationLeading)
 
-	pages := []refreshable{dashTab, netTab, dhcpTab, dnsTab, portTab, devTab, provTab, inspTab, logsTab, setTab}
+	pages := []refreshable{dashTab, netTab, dhcpTab, dnsTab, portTab, labnetTab, devTab, provTab, inspTab, logsTab, setTab}
 
 	applySnap := func(snap app.DashboardSnapshot) {
 		if snap.Mode == config.ModeProvisioning {

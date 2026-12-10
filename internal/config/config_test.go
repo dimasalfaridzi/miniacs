@@ -176,3 +176,30 @@ func TestPortDetectAndCatchAllDNSValidationAndRoundTrip(t *testing.T) {
 		t.Fatal("expected Validate error when probe ports exceed MaxProbeListeners")
 	}
 }
+
+func TestLabNetAndDNSForwardValidation(t *testing.T) {
+	cfg := Default()
+	cfg.DNS.ForwardEnabled = true
+	cfg.DNS.UpstreamServer = "8.8.8.8:53"
+	cfg.LabNet.NTPEnabled = true
+	cfg.LabNet.NTPPort = 123
+	cfg.LabNet.ICMPEnabled = true
+	cfg.LabNet.ICMPTargets = "8.8.8.8, 1.1.1.1"
+	cfg.LabNet.ProxyEnabled = true
+	cfg.LabNet.ProxyRules = []ProxyRuleConfig{{ListenPort: 7547, TargetAddr: "10.0.0.5:7547", Enabled: true}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid LabNet/DNS forward config, got %v", err)
+	}
+
+	badICMP := Default()
+	badICMP.LabNet.ICMPTargets = "not-an-ip"
+	if err := badICMP.Validate(); err == nil {
+		t.Fatal("expected error for invalid ICMP target")
+	}
+
+	badProxy := Default()
+	badProxy.LabNet.ProxyRules = []ProxyRuleConfig{{ListenPort: 8080, TargetAddr: "missing-port", Enabled: true}}
+	if err := badProxy.Validate(); err == nil {
+		t.Fatal("expected error for invalid proxy target")
+	}
+}

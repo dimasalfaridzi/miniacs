@@ -142,13 +142,15 @@ type dnsTab struct {
 	root fyne.CanvasObject
 	ctrl *app.Controller
 
-	chkEnabled  *widget.Check
-	portEntry   *widget.Entry
-	acsHost     *widget.Entry
-	ttlEntry    *widget.Entry
-	chkDiag     *widget.Check
-	chkRefuse   *widget.Check
-	chkCatchAll *widget.Check
+	chkEnabled    *widget.Check
+	portEntry     *widget.Entry
+	acsHost       *widget.Entry
+	ttlEntry      *widget.Entry
+	chkDiag       *widget.Check
+	chkRefuse     *widget.Check
+	chkCatchAll   *widget.Check
+	chkForward    *widget.Check
+	upstreamEntry *widget.Entry
 
 	records    []config.DNSRecord
 	recTable   *widget.Table
@@ -160,16 +162,18 @@ type dnsTab struct {
 func newDNSTab(w fyne.Window, ctrl *app.Controller) *dnsTab {
 	cfg := ctrl.Config()
 	t := &dnsTab{
-		ctrl:        ctrl,
-		chkEnabled:  widget.NewCheck("Enable local DNS responder (no external forwarding)", nil),
-		portEntry:   widget.NewEntry(),
-		acsHost:     widget.NewEntry(),
-		ttlEntry:    widget.NewEntry(),
-		chkDiag:     widget.NewCheck("Log all DNS queries (diagnostic mode)", nil),
-		chkRefuse:   widget.NewCheck("Return REFUSED instead of NXDOMAIN for unknown hosts", nil),
-		chkCatchAll: widget.NewCheck("Catch-all DNS: resolve unknown A queries to MiniACS IP", nil),
-		records:     append([]config.DNSRecord(nil), cfg.DNS.Records...),
-		recSel:      -1,
+		ctrl:          ctrl,
+		chkEnabled:    widget.NewCheck("Enable local DNS responder (no external forwarding)", nil),
+		portEntry:     widget.NewEntry(),
+		acsHost:       widget.NewEntry(),
+		ttlEntry:      widget.NewEntry(),
+		chkDiag:       widget.NewCheck("Log all DNS queries (diagnostic mode)", nil),
+		chkRefuse:     widget.NewCheck("Return REFUSED instead of NXDOMAIN for unknown hosts", nil),
+		chkCatchAll:   widget.NewCheck("Catch-all DNS: resolve unknown A queries to MiniACS IP", nil),
+		chkForward:    widget.NewCheck("Forward unknown queries to upstream DNS (opt-in)", nil),
+		upstreamEntry: widget.NewEntry(),
+		records:       append([]config.DNSRecord(nil), cfg.DNS.Records...),
+		recSel:        -1,
 	}
 	t.chkEnabled.SetChecked(cfg.DNS.Enabled)
 	t.portEntry.SetText(strconv.Itoa(cfg.DNS.Port))
@@ -178,6 +182,9 @@ func newDNSTab(w fyne.Window, ctrl *app.Controller) *dnsTab {
 	t.chkDiag.SetChecked(cfg.DNS.DiagnosticMode)
 	t.chkRefuse.SetChecked(cfg.DNS.RefuseUnknown)
 	t.chkCatchAll.SetChecked(cfg.DNS.CatchAll)
+	t.chkForward.SetChecked(cfg.DNS.ForwardEnabled)
+	t.upstreamEntry.SetText(cfg.DNS.UpstreamServer)
+	t.upstreamEntry.SetPlaceHolder("1.1.1.1:53")
 
 	saveCfg := func() {
 		c := ctrl.Config()
@@ -198,6 +205,8 @@ func newDNSTab(w fyne.Window, ctrl *app.Controller) *dnsTab {
 		c.DNS.DiagnosticMode = t.chkDiag.Checked
 		c.DNS.RefuseUnknown = t.chkRefuse.Checked
 		c.DNS.CatchAll = t.chkCatchAll.Checked
+		c.DNS.ForwardEnabled = t.chkForward.Checked
+		c.DNS.UpstreamServer = strings.TrimSpace(t.upstreamEntry.Text)
 		c.DNS.Records = append([]config.DNSRecord(nil), t.records...)
 		if err := ctrl.SaveConfig(c); err != nil {
 			dialog.ShowError(err, w)
@@ -265,10 +274,12 @@ func newDNSTab(w fyne.Window, ctrl *app.Controller) *dnsTab {
 			{widget.NewLabel("Listen Port (UDP+TCP):"), t.portEntry},
 			{widget.NewLabel("Primary ACS Hostname:"), t.acsHost},
 			{widget.NewLabel("Default TTL (s):"), t.ttlEntry},
+			{widget.NewLabel("Upstream DNS (opt-in):"), t.upstreamEntry},
 		}),
 		t.chkDiag,
 		t.chkRefuse,
 		t.chkCatchAll,
+		t.chkForward,
 		toolbar(btnSave),
 	)
 

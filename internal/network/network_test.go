@@ -203,6 +203,48 @@ func TestConfiguratorPortDetectFirewallLifecycle(t *testing.T) {
 	}
 }
 
+func TestConfiguratorLabNetFirewallLifecycle(t *testing.T) {
+	recPath := filepath.Join(t.TempDir(), "recovery.json")
+	runner := &fakeRunner{}
+	cfg := &Configurator{
+		Runner:       runner,
+		IsElevated:   func() bool { return true },
+		RecoveryPath: recPath,
+	}
+
+	if err := cfg.AddLabNetFirewallRules("192.168.77.1", "255.255.255.0", true, 123, "8080,8443"); err != nil {
+		t.Fatalf("AddLabNetFirewallRules: %v", err)
+	}
+	pend, err := cfg.PendingRecovery()
+	if err != nil || pend == nil || len(pend.FirewallRules) != 3 {
+		t.Fatalf("expected 3 LabNet firewall rules in recovery.json, got %+v err=%v", pend, err)
+	}
+
+	var sawICMP, sawNTP, sawProxy bool
+	for _, c := range runner.cmds {
+		j := strings.Join(c.args, " ")
+		if strings.Contains(j, "name=MiniACS-Temp-ICMP") && strings.Contains(j, "protocol=icmpv4:8,any") {
+			sawICMP = true
+		}
+		if strings.Contains(j, "name=MiniACS-Temp-NTP") && strings.Contains(j, "localport=123") {
+			sawNTP = true
+		}
+		if strings.Contains(j, "name=MiniACS-Temp-Proxy") && strings.Contains(j, "localport=8080,8443") {
+			sawProxy = true
+		}
+	}
+	if !sawICMP || !sawNTP || !sawProxy {
+		t.Fatalf("missing expected LabNet rules: icmp=%v ntp=%v proxy=%v", sawICMP, sawNTP, sawProxy)
+	}
+
+	if err := cfg.RemoveLabNetFirewallRules(); err != nil {
+		t.Fatalf("RemoveLabNetFirewallRules: %v", err)
+	}
+	if pendAfter, err := cfg.PendingRecovery(); err != nil || pendAfter != nil {
+		t.Fatalf("expected recovery.json cleaned up after RemoveLabNetFirewallRules, got %+v err=%v", pendAfter, err)
+	}
+}
+
 func TestEnumerateAdaptersReadOnly(t *testing.T) {
 	adapters, err := EnumerateAdapters()
 	if err != nil {

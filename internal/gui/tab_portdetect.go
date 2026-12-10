@@ -23,6 +23,7 @@ type portDetectTab struct {
 	chkRaw        *widget.Check
 	chkOnlySubnet *widget.Check
 	chkProbe      *widget.Check
+	chkHTTPCheck  *widget.Check
 	chkVerbose    *widget.Check
 	chkAutoStart  *widget.Check
 	probeEntry    *widget.Entry
@@ -41,6 +42,7 @@ type portDetectTab struct {
 
 	suppressVerbose    bool
 	suppressOnlySubnet bool
+	suppressHTTPCheck  bool
 }
 
 func newPortDetectTab(w fyne.Window, ctrl *app.Controller) *portDetectTab {
@@ -76,6 +78,17 @@ func newPortDetectTab(w fyne.Window, ctrl *app.Controller) *portDetectTab {
 	t.chkProbe = widget.NewCheck("TCP Probe Listeners (HTTP Path / TLS SNI)", nil)
 	t.chkProbe.SetChecked(cfg.PortDetect.EnableProbe)
 
+	t.chkHTTPCheck = widget.NewCheck("Reply 200/204 to HTTP GET checks on probes", func(checked bool) {
+		if t.suppressHTTPCheck {
+			return
+		}
+		ctrl.SetPortDetectRespondHTTP(checked)
+		c := ctrl.Config()
+		c.PortDetect.RespondHTTPCheck = checked
+		_ = ctrl.SaveConfig(c)
+	})
+	t.chkHTTPCheck.SetChecked(cfg.PortDetect.RespondHTTPCheck)
+
 	t.chkVerbose = widget.NewCheck("Verbose progress & packet log", func(checked bool) {
 		if t.suppressVerbose {
 			return
@@ -101,6 +114,7 @@ func newPortDetectTab(w fyne.Window, ctrl *app.Controller) *portDetectTab {
 		c.PortDetect.EnableRaw = t.chkRaw.Checked
 		c.PortDetect.OnlySubnet = t.chkOnlySubnet.Checked
 		c.PortDetect.EnableProbe = t.chkProbe.Checked
+		c.PortDetect.RespondHTTPCheck = t.chkHTTPCheck.Checked
 		c.PortDetect.Verbose = t.chkVerbose.Checked
 		c.PortDetect.AutoStart = t.chkAutoStart.Checked
 		c.PortDetect.ProbePorts = strings.TrimSpace(t.probeEntry.Text)
@@ -195,7 +209,7 @@ func newPortDetectTab(w fyne.Window, ctrl *app.Controller) *portDetectTab {
 	hint.Wrapping = fyne.TextWrapWord
 
 	topForm := container.NewVBox(
-		toolbar(t.chkRaw, t.chkOnlySubnet, t.chkProbe, t.chkVerbose, t.chkAutoStart),
+		toolbar(t.chkRaw, t.chkOnlySubnet, t.chkProbe, t.chkHTTPCheck, t.chkVerbose, t.chkAutoStart),
 		kvGrid([][2]fyne.CanvasObject{
 			{widget.NewLabel("Probe Ports / Ranges:"), t.probeEntry},
 			{widget.NewLabel("Raw Port Filter:"), t.rawFilter},
@@ -232,6 +246,11 @@ func (t *portDetectTab) refresh(snap app.DashboardSnapshot) {
 		t.suppressOnlySubnet = true
 		t.chkOnlySubnet.SetChecked(p.OnlySubnet)
 		t.suppressOnlySubnet = false
+	}
+	if t.chkHTTPCheck.Checked != p.RespondHTTPCheck {
+		t.suppressHTTPCheck = true
+		t.chkHTTPCheck.SetChecked(p.RespondHTTPCheck)
+		t.suppressHTTPCheck = false
 	}
 
 	if p.Running {

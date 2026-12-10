@@ -300,6 +300,117 @@ func (c *Configurator) RemovePortDetectFirewallRule() error {
 	return c.saveRecovery(st)
 }
 
+var labNetFirewallRuleNames = []string{
+	"MiniACS-Temp-ICMP",
+	"MiniACS-Temp-NTP",
+	"MiniACS-Temp-Proxy",
+}
+
+// AddLabNetFirewallRules adds narrowly scoped inbound firewall rules for Lab WAN simulation
+// and selective TCP proxy listeners bound strictly to localIP and its isolated subnet.
+func (c *Configurator) AddLabNetFirewallRules(localIP, mask string, allowICMP bool, ntpPort int, proxyPorts string) error {
+	if !c.isElevated() {
+		return ErrNeedAdmin
+	}
+	ip, err := netip.ParseAddr(localIP)
+	if err != nil {
+		return fmt.Errorf("invalid local IP: %w", err)
+	}
+	plen, ok := config.ParseSubnetMask(mask)
+	if !ok {
+		return fmt.Errorf("invalid subnet mask %q", mask)
+	}
+	subnet := netip.PrefixFrom(ip, plen).Masked().String()
+
+	type ruleSpec struct {
+		name      string
+		proto     string
+		localPort string
+	}
+	var specs []ruleSpec
+	if allowICMP {
+		specs = append(specs, ruleSpec{name: "MiniACS-Temp-ICMP", proto: "icmpv4:8,any"})
+	}
+	if ntpPort > 0 && ntpPort <= 65535 {
+		specs = append(specs, ruleSpec{name: "MiniACS-Temp-NTP", proto: "UDP", localPort: strconv.Itoa(ntpPort)})
+	}
+	if strings.TrimSpace(proxyPorts) != "" {
+		specs = append(specs, ruleSpec{name: "MiniACS-Temp-Proxy", proto: "TCP", localPort: strings.TrimSpace(proxyPorts)})
+	}
+	if len(specs) == 0 {
+		return nil
+	}
+
+	st, err := c.PendingRecovery()
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		st = &RecoveryState{
+			Timestamp: time.Now().UTC(),
+			PID:       os.Getpid(),
+		}
+	}
+
+	for _, sp := range specs {
+		_, _ = c.Runner.Run("netsh", "advfirewall", "firewall", "delete", "rule", "name="+sp.name)
+		args := []string{
+			"advfirewall", "firewall", "add", "rule",
+			"name=" + sp.name,
+			"dir=in",
+			"action=allow",
+			"protocol=" + sp.proto,
+			"localip=" + localIP,
+			"remoteip=" + subnet,
+		}
+		if sp.localPort != "" {
+			args = append(args, "localport="+sp.localPort)
+		}
+		out, err := c.Runner.Run("netsh", args...)
+		if err != nil {
+			_ = c.RemoveLabNetFirewallRules()
+			return fmt.Errorf("add firewall rule %s failed (%s): %w", sp.name, out, err)
+		}
+		if !containsStr(st.FirewallRules, sp.name) {
+			st.FirewallRules = append(st.FirewallRules, sp.name)
+		}
+	}
+	return c.saveRecovery(st)
+}
+
+// RemoveLabNetFirewallRules deletes temporary Lab WAN/Proxy firewall rules and updates recovery.json.
+func (c *Configurator) RemoveLabNetFirewallRules() error {
+	if !c.isElevated() {
+		return nil
+	}
+	for _, n := range labNetFirewallRuleNames {
+		_, _ = c.Runner.Run("netsh", "advfirewall", "firewall", "delete", "rule", "name="+n)
+	}
+	st, err := c.PendingRecovery()
+	if err != nil || st == nil {
+		return nil
+	}
+	dropSet := map[string]bool{
+		"MiniACS-Temp-ICMP":  true,
+		"MiniACS-Temp-NTP":   true,
+		"MiniACS-Temp-Proxy": true,
+	}
+	kept := make([]string, 0, len(st.FirewallRules))
+	for _, r := range st.FirewallRules {
+		if !dropSet[r] {
+			kept = append(kept, r)
+		}
+	}
+	st.FirewallRules = kept
+	if st.AdapterName == "" && len(st.FirewallRules) == 0 {
+		if c.RecoveryPath != "" {
+			_ = os.Remove(c.RecoveryPath)
+		}
+		return nil
+	}
+	return c.saveRecovery(st)
+}
+
 // RemoveFirewallRules deletes the named temporary MiniACS firewall rules.
 func (c *Configurator) RemoveFirewallRules(names []string) error {
 	if len(names) == 0 {

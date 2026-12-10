@@ -233,3 +233,89 @@ func TestControllerPortDetectorLifecycleAndApply(t *testing.T) {
 		t.Fatal("expected ClearPortDetections to empty results")
 	}
 }
+
+func TestControllerLabNetNTPAndProxyLifecycle(t *testing.T) {
+	var ntpPort, proxyPort int
+	for cand := 17300; cand < 17500; cand++ {
+		pc, e := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", cand))
+		if e == nil {
+			_ = pc.Close()
+			ntpPort = cand
+			break
+		}
+	}
+	for cand := 17500; cand < 17700; cand++ {
+		ln, e := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cand))
+		if e == nil {
+			_ = ln.Close()
+			proxyPort = cand
+			break
+		}
+	}
+	if ntpPort == 0 || proxyPort == 0 {
+		t.Fatal("could not find free loopback ports")
+	}
+
+	targetLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer targetLn.Close()
+	go func() {
+		for {
+			c, e := targetLn.Accept()
+			if e != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	cfg := config.Default()
+	cfg.Network.AdapterName = config.LoopbackAdapterName
+	cfg.LabNet.NTPEnabled = true
+	cfg.LabNet.NTPPort = ntpPort
+	cfg.LabNet.ICMPEnabled = false
+	cfg.LabNet.ProxyEnabled = true
+	cfg.LabNet.ProxyRules = []config.ProxyRuleConfig{
+		{ListenPort: proxyPort, TargetAddr: targetLn.Addr().String(), Enabled: true},
+	}
+
+	logMgr := logging.NewManager(logging.Options{Level: logging.LevelDebug})
+	defer logMgr.Close()
+
+	ctrl := NewController(filepath.Join(t.TempDir(), "config.json"), cfg, logMgr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := ctrl.StartLabNet(ctx); err != nil {
+		t.Fatalf("StartLabNet: %v", err)
+	}
+	snap := ctrl.Snapshot()
+	if !snap.LabNet.Running || snap.LabNet.ProxyRulesActive != 1 {
+		t.Fatalf("expected LabNet running with 1 proxy rule, got %+v", snap.LabNet)
+	}
+
+	// Send an NTP packet to confirm NTPServer replies
+	uc, err := net.DialTimeout("udp4", fmt.Sprintf("127.0.0.1:%d", ntpPort), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := make([]byte, 48)
+	req[0] = (0 << 6) | (4 << 3) | 3
+	_, _ = uc.Write(req)
+	buf := make([]byte, 64)
+	_ = uc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := uc.Read(buf)
+	_ = uc.Close()
+	if err != nil || n != 48 {
+		t.Fatalf("NTP loopback reply failed: n=%d err=%v", n, err)
+	}
+
+	if err := ctrl.StopLabNet(context.Background()); err != nil {
+		t.Fatalf("StopLabNet: %v", err)
+	}
+	if snapAfter := ctrl.Snapshot(); snapAfter.LabNet.Running {
+		t.Fatal("expected LabNet stopped")
+	}
+}

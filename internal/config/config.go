@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -29,13 +30,33 @@ const LoopbackAdapterName = "Loopback (test mode)"
 
 // PortDetectConfig configures client port discovery (raw all-ports sniffer and TCP range probes).
 type PortDetectConfig struct {
-	AutoStart     bool   `json:"auto_start"`
-	EnableRaw     bool   `json:"enable_raw"`
-	OnlySubnet    bool   `json:"only_subnet"`
-	RawPortFilter string `json:"raw_port_filter"`
-	EnableProbe   bool   `json:"enable_probe"`
-	ProbePorts    string `json:"probe_ports"`
-	Verbose       bool   `json:"verbose"`
+	AutoStart        bool   `json:"auto_start"`
+	EnableRaw        bool   `json:"enable_raw"`
+	OnlySubnet       bool   `json:"only_subnet"`
+	RawPortFilter    string `json:"raw_port_filter"`
+	EnableProbe      bool   `json:"enable_probe"`
+	ProbePorts       string `json:"probe_ports"`
+	RespondHTTPCheck bool   `json:"respond_http_check"`
+	Verbose          bool   `json:"verbose"`
+}
+
+// ProxyRuleConfig defines a single selective TCP passthrough rule from the isolated interface.
+type ProxyRuleConfig struct {
+	ListenPort int    `json:"listen_port"`
+	TargetAddr string `json:"target_addr"`
+	Enabled    bool   `json:"enabled"`
+}
+
+// LabNetConfig configures offline WAN simulation (NTP, Npcap ICMP ping responder)
+// and optional selective TCP passthrough proxy rules.
+type LabNetConfig struct {
+	AutoStart    bool              `json:"auto_start"`
+	NTPEnabled   bool              `json:"ntp_enabled"`
+	NTPPort      int               `json:"ntp_port"`
+	ICMPEnabled  bool              `json:"icmp_enabled"`
+	ICMPTargets  string            `json:"icmp_targets"`
+	ProxyEnabled bool              `json:"proxy_enabled"`
+	ProxyRules   []ProxyRuleConfig `json:"proxy_rules,omitempty"`
 }
 
 // Config holds persistent application configuration.
@@ -44,6 +65,7 @@ type Config struct {
 	DHCP       DHCPConfig       `json:"dhcp"`
 	DNS        DNSConfig        `json:"dns"`
 	PortDetect PortDetectConfig `json:"port_detect"`
+	LabNet     LabNetConfig     `json:"lab_net"`
 	ACS        ACSConfig        `json:"acs"`
 	Queue      QueueConfig      `json:"queue"`
 	GUI        GUIConfig        `json:"gui"`
@@ -86,6 +108,8 @@ type DNSConfig struct {
 	DiagnosticMode bool        `json:"diagnostic_mode"`
 	RefuseUnknown  bool        `json:"refuse_unknown"`
 	CatchAll       bool        `json:"catch_all"`
+	ForwardEnabled bool        `json:"forward_enabled"`
+	UpstreamServer string      `json:"upstream_server"`
 	Records        []DNSRecord `json:"records"`
 }
 
@@ -226,6 +250,7 @@ func NormalizeUIScale(s float64) float64 {
 func (c Config) Clone() Config {
 	cp := c
 	cp.DNS.Records = append([]DNSRecord(nil), c.DNS.Records...)
+	cp.LabNet.ProxyRules = append([]ProxyRuleConfig(nil), c.LabNet.ProxyRules...)
 	cp.ACS.AllowListSerials = append([]string(nil), c.ACS.AllowListSerials...)
 	if c.ACS.ConnReqCreds != nil {
 		cp.ACS.ConnReqCreds = make(map[string]ConnReqCred, len(c.ACS.ConnReqCreds))
@@ -331,14 +356,25 @@ func Default() Config {
 			DefaultTTL:     60,
 			DiagnosticMode: true,
 			CatchAll:       false,
+			ForwardEnabled: false,
+			UpstreamServer: "1.1.1.1:53",
 		},
 		PortDetect: PortDetectConfig{
-			AutoStart:   false,
-			EnableRaw:   true,
-			OnlySubnet:  true,
-			EnableProbe: true,
-			ProbePorts:  "80, 443, 7547, 8000-8010, 8080, 8081, 8443, 9090, 30005",
-			Verbose:     false,
+			AutoStart:        false,
+			EnableRaw:        true,
+			OnlySubnet:       true,
+			EnableProbe:      true,
+			ProbePorts:       "80, 443, 7547, 8000-8010, 8080, 8081, 8443, 9090, 30005",
+			RespondHTTPCheck: false,
+			Verbose:          false,
+		},
+		LabNet: LabNetConfig{
+			AutoStart:    false,
+			NTPEnabled:   true,
+			NTPPort:      123,
+			ICMPEnabled:  false,
+			ICMPTargets:  "8.8.8.8, 1.1.1.1",
+			ProxyEnabled: false,
 		},
 		ACS: ACSConfig{
 			Enabled:                  true,
@@ -546,6 +582,18 @@ func (c Config) Validate() error {
 			errs = append(errs, fmt.Sprintf("DNS record %d has invalid IPv4 %q", i+1, rec.IP))
 		}
 	}
+	if c.DNS.ForwardEnabled {
+		up := strings.TrimSpace(c.DNS.UpstreamServer)
+		if up == "" {
+			errs = append(errs, "DNS upstream server cannot be empty when forwarding is enabled")
+		} else if strings.Contains(up, ":") {
+			if h, _, splitErr := net.SplitHostPort(up); splitErr != nil || strings.TrimSpace(h) == "" {
+				errs = append(errs, fmt.Sprintf("invalid DNS upstream server %q", up))
+			}
+		} else if _, err := parseIPv4(up); err != nil && !hostnameRe.MatchString(up) {
+			errs = append(errs, fmt.Sprintf("invalid DNS upstream server %q", up))
+		}
+	}
 
 	if _, err := portdetect.ParsePortSpec(c.PortDetect.RawPortFilter); err != nil {
 		errs = append(errs, fmt.Sprintf("invalid port detector raw filter %q: %v", c.PortDetect.RawPortFilter, err))
@@ -554,6 +602,28 @@ func (c Config) Validate() error {
 		errs = append(errs, fmt.Sprintf("invalid probe ports/ranges %q: %v", c.PortDetect.ProbePorts, err))
 	} else if c.PortDetect.EnableProbe && len(ports) > portdetect.MaxProbeListeners {
 		errs = append(errs, fmt.Sprintf("probe port count %d exceeds maximum %d", len(ports), portdetect.MaxProbeListeners))
+	}
+
+	if c.LabNet.NTPPort < 1 || c.LabNet.NTPPort > 65535 {
+		errs = append(errs, "NTP port must be between 1 and 65535")
+	}
+	if strings.TrimSpace(c.LabNet.ICMPTargets) != "" {
+		fields := strings.FieldsFunc(c.LabNet.ICMPTargets, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t'
+		})
+		for _, tok := range fields {
+			if _, err := parseIPv4(tok); err != nil {
+				errs = append(errs, fmt.Sprintf("invalid ICMP ping target IP %q", tok))
+			}
+		}
+	}
+	for i, rule := range c.LabNet.ProxyRules {
+		if rule.ListenPort < 1 || rule.ListenPort > 65535 {
+			errs = append(errs, fmt.Sprintf("proxy rule %d listen port must be 1..65535", i+1))
+		}
+		if h, pStr, splitErr := net.SplitHostPort(strings.TrimSpace(rule.TargetAddr)); splitErr != nil || strings.TrimSpace(h) == "" || strings.TrimSpace(pStr) == "" {
+			errs = append(errs, fmt.Sprintf("proxy rule %d target %q must be host:port", i+1, rule.TargetAddr))
+		}
 	}
 
 	if c.ACS.Port < 1 || c.ACS.Port > 65535 {

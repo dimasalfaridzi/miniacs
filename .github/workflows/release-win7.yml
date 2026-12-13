@@ -1,21 +1,21 @@
-name: Release Win7 Build
+name: Release Multi-OS Build
 
 on:
   push:
     tags:
-      - 'v*-win7'
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v1.7.0-win7)'
+        description: 'Release tag name (e.g. v1.8.0-win7)'
         required: true
-        default: 'v1.7.0-win7'
+        default: 'v1.8.0-win7'
 
 permissions:
   contents: write
 
 jobs:
-  release-win7:
+  build-windows:
     runs-on: windows-latest
     steps:
       - name: Preserve LF line endings on Windows checkout
@@ -71,10 +71,11 @@ jobs:
       - name: Package portable Win7 archive
         shell: pwsh
         run: |
-          $zipPath = "dist\win7\MiniACS-$($env:RELEASE_TAG)-portable.zip"
+          $zipPath = "dist\win7\MiniACS-$($env:RELEASE_TAG)-win7-portable.zip"
           $items = @(
             'dist\win7\MiniACS.exe',
             'dist\win7\MiniACS-debug.exe',
+            'dist\win7\MiniACS-cli.exe',
             'dist\win7\opengl32.dll',
             'dist\win7\libgallium_wgl.dll',
             'dist\win7\dxil.dll',
@@ -82,8 +83,103 @@ jobs:
             'dist\win7\SHA256SUMS.txt'
           )
           Compress-Archive -Path $items -DestinationPath $zipPath -Force
-          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          Add-Content -LiteralPath 'dist\win7\SHA256SUMS.txt' -Value ("{0}  {1}" -f $zipHash, (Split-Path -Leaf $zipPath)) -Encoding Ascii
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/win7/MiniACS.exe
+            dist/win7/MiniACS-debug.exe
+            dist/win7/MiniACS-cli.exe
+            dist/win7/MiniACS-*-win7-portable.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.20.14
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.20.14'
+
+      - name: Install Fyne OpenGL & X11 development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev
+
+      - name: Resolve release version
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${{ github.ref_name }}"; fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_VER=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Test & build Linux binaries (GUI+CLI amd64, CLI amd64/arm64)
+        run: |
+          mkdir -p dist/linux
+          go test ./...
+          CGO_ENABLED=1 go build -trimpath -ldflags "-s -w -X main.version=${RELEASE_VER}" -o dist/linux/MiniACS-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${RELEASE_VER}" -o dist/linux/miniacs-cli-linux-amd64 ./cmd/miniacs-cli
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=${RELEASE_VER}" -o dist/linux/miniacs-cli-linux-arm64 ./cmd/miniacs-cli
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/linux/*
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.20.14
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.20.14'
+
+      - name: Resolve release version
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${{ github.ref_name }}"; fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_VER=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Test & build macOS binaries (GUI+CLI arm64, CLI arm64/amd64)
+        run: |
+          mkdir -p dist/macos
+          go test ./...
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=${RELEASE_VER}" -o dist/macos/MiniACS-darwin-arm64 .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=${RELEASE_VER}" -o dist/macos/miniacs-cli-darwin-arm64 ./cmd/miniacs-cli
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${RELEASE_VER}" -o dist/macos/miniacs-cli-darwin-amd64 ./cmd/miniacs-cli
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/macos/*
+
+  publish-release:
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${{ github.ref_name }}"; fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
 
       - name: Publish GitHub Release with compiled executables
         uses: softprops/action-gh-release@v2
@@ -92,8 +188,4 @@ jobs:
           name: MiniACS ${{ env.RELEASE_TAG }}
           generate_release_notes: true
           make_latest: true
-          files: |
-            dist/win7/MiniACS.exe
-            dist/win7/MiniACS-debug.exe
-            dist/win7/MiniACS-*-portable.zip
-            dist/win7/SHA256SUMS.txt
+          files: release-assets/*

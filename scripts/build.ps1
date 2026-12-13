@@ -52,6 +52,22 @@ try {
         throw "debug build failed with exit code $LASTEXITCODE"
     }
 
+    Write-Host '=== Building pure-Go CLI dist\win7\MiniACS-cli.exe ==='
+    $prevCGO = $env:CGO_ENABLED
+    try {
+        $env:CGO_ENABLED = '0'
+        & go build -trimpath -ldflags "-s -w -X main.version=$Version" -o 'dist\win7\MiniACS-cli.exe' ./cmd/miniacs-cli
+        if ($LASTEXITCODE -ne 0) {
+            throw "CLI build failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        if ($null -eq $prevCGO) {
+            Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
+        } else {
+            $env:CGO_ENABLED = $prevCGO
+        }
+    }
+
     Write-Host '=== Checking PE subsystem and DLL imports on dist\win7\MiniACS.exe ==='
     $objdumpCmd = Get-Command objdump.exe -ErrorAction SilentlyContinue
     if ($objdumpCmd) {
@@ -106,7 +122,7 @@ try {
 
     Write-Host '=== Writing dist\win7\SHA256SUMS.txt ==='
     $hashes = @()
-    $sumTargets = @('dist\win7\MiniACS.exe', 'dist\win7\MiniACS-debug.exe')
+    $sumTargets = @('dist\win7\MiniACS.exe', 'dist\win7\MiniACS-debug.exe', 'dist\win7\MiniACS-cli.exe')
     foreach ($optDll in @('dist\win7\opengl32.dll', 'dist\win7\libgallium_wgl.dll', 'dist\win7\dxil.dll')) {
         if (Test-Path -LiteralPath $optDll) {
             $sumTargets += $optDll

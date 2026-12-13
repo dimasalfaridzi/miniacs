@@ -13,61 +13,9 @@ import (
 )
 
 const (
-	ifTypeEthernet         = 6
-	ifTypeWiFi             = 71
-	ifTypeLoopback         = 24
 	ipAdapterDHCP          = 0x0004
 	gaaFlagIncludeGateways = 0x0080
 )
-
-// Adapter describes a Windows network interface discovered via GetAdaptersAddresses.
-type Adapter struct {
-	Index       uint32
-	Name        string
-	Description string
-	GUID        string
-	MAC         string
-	IPv4        []netip.Prefix
-	Gateways    []netip.Addr
-	DHCPEnabled bool
-	OperUp      bool
-	IfType      uint32
-	IsVirtual   bool
-}
-
-// TypeLabel returns a human-readable interface media category.
-func (a Adapter) TypeLabel() string {
-	switch {
-	case a.IfType == ifTypeLoopback:
-		return "Loopback"
-	case a.IfType == ifTypeWiFi:
-		return "Wi-Fi"
-	case a.IsVirtual:
-		return "Virtual"
-	case a.IfType == ifTypeEthernet:
-		return "Ethernet"
-	default:
-		return fmt.Sprintf("Type %d", a.IfType)
-	}
-}
-
-// IPv4Strings formats all assigned IPv4 CIDR prefixes as strings.
-func (a Adapter) IPv4Strings() []string {
-	out := make([]string, 0, len(a.IPv4))
-	for _, p := range a.IPv4 {
-		out = append(out, p.String())
-	}
-	return out
-}
-
-// GatewayStrings formats all IPv4 default gateways as strings.
-func (a Adapter) GatewayStrings() []string {
-	out := make([]string, 0, len(a.Gateways))
-	for _, g := range a.Gateways {
-		out = append(out, g.String())
-	}
-	return out
-}
 
 // EnumerateAdapters queries Windows IP Helper APIs for all IPv4 network adapters.
 func EnumerateAdapters() ([]Adapter, error) {
@@ -133,7 +81,7 @@ func EnumerateAdapters() ([]Adapter, error) {
 			DHCPEnabled: (aa.Flags & ipAdapterDHCP) != 0,
 			OperUp:      aa.OperStatus == windows.IfOperStatusUp,
 			IfType:      aa.IfType,
-			IsVirtual:   looksVirtual(name, desc),
+			IsVirtual:   looksVirtualName(name, desc),
 		})
 	}
 	return result, nil
@@ -145,28 +93,4 @@ func sockaddrToIPv4(raw *syscall.RawSockaddrAny) (netip.Addr, bool) {
 	}
 	sa := (*syscall.RawSockaddrInet4)(unsafe.Pointer(raw))
 	return netip.AddrFrom4(sa.Addr), true
-}
-
-func looksVirtual(name, desc string) bool {
-	combined := strings.ToLower(name + " " + desc)
-	keywords := []string{
-		"vmware",
-		"hyper-v",
-		"wireguard",
-		"zerotier",
-		"warp",
-		"cloudflare",
-		"virtualbox",
-		"tap-",
-		"tap ",
-		"wintun",
-		"loopback",
-		"vethernet",
-	}
-	for _, kw := range keywords {
-		if strings.Contains(combined, kw) {
-			return true
-		}
-	}
-	return false
 }

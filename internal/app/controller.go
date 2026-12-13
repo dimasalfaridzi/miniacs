@@ -426,11 +426,20 @@ func (c *Controller) RefreshAdapters() error {
 
 // SaveConfig validates, persists atomically, and updates live logging/DNS settings.
 func (c *Controller) SaveConfig(cfg config.Config) error {
+	return c.applyConfig(cfg, true)
+}
+
+// ApplyRuntimeConfig validates and applies configuration overrides in memory without writing config.json.
+func (c *Controller) ApplyRuntimeConfig(cfg config.Config) error {
+	return c.applyConfig(cfg, false)
+}
+
+func (c *Controller) applyConfig(cfg config.Config, persist bool) error {
 	cfg.GUI.UIScale = config.NormalizeUIScale(cfg.GUI.UIScale)
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	if c.cfgPath != "" {
+	if persist && c.cfgPath != "" {
 		if err := config.Save(c.cfgPath, cfg); err != nil {
 			return err
 		}
@@ -452,7 +461,11 @@ func (c *Controller) SaveConfig(cfg config.Config) error {
 			dnsSvc.UpdateUSPDNSSD(sd)
 		}
 	}
-	c.appLog.Info("Configuration saved")
+	if persist {
+		c.appLog.Info("Configuration saved")
+	} else {
+		c.appLog.Info("Runtime configuration applied (not persisted)")
+	}
 	return nil
 }
 
@@ -607,10 +620,11 @@ func (c *Controller) StartServices(ctx context.Context) error {
 		poolStart, _ := netip.ParseAddr(cfg.DHCP.PoolStart)
 		poolEnd, _ := netip.ParseAddr(cfg.DHCP.PoolEnd)
 		dhcpSvc = dhcp.NewService(dhcp.Options{
-			BindIP:    bindIP,
-			Port:      67,
-			PoolStart: poolStart,
-			PoolEnd:   poolEnd,
+			InterfaceName: cfg.Network.AdapterName,
+			BindIP:        bindIP,
+			Port:          67,
+			PoolStart:     poolStart,
+			PoolEnd:       poolEnd,
 			HandlerConfig: dhcp.HandlerConfig{
 				ServerIP:             bindIP,
 				SubnetPrefix:         subnetPrefix,
@@ -947,8 +961,12 @@ func (c *Controller) StartLabNet(ctx context.Context) error {
 
 	adapterGUID := cfg.Network.AdapterGUID
 	for _, a := range adapters {
-		if a.Name == cfg.Network.AdapterName && a.GUID != "" {
-			adapterGUID = a.GUID
+		if a.Name == cfg.Network.AdapterName {
+			if a.GUID != "" {
+				adapterGUID = a.GUID
+			} else if adapterGUID == "" {
+				adapterGUID = a.Name
+			}
 			break
 		}
 	}

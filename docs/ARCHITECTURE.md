@@ -2,15 +2,16 @@
 
 ## Overview
 
-MiniACS is a single-binary Windows AMD64 desktop utility written in Go with a Fyne v2 GUI. It isolates CPE provisioning traffic onto a dedicated network interface and coordinates DHCPv4 (Options 43 & 125), local authoritative DNS (with USP DNS-SD), a TR-069 CWMP HTTP/SOAP server, and a TR-369 USP Controller (WebSocket, MQTT 3.1.1/5.0, STOMP 1.2) under an explicit Monitor/Provisioning mode boundary.
+MiniACS is a cross-platform (Windows 7+ AMD64, Linux, macOS) utility written in Go with both a Fyne v2 desktop GUI and an interactive/headless CLI mode (`miniacs-cli` / `-cli`). It isolates CPE provisioning traffic onto a dedicated network interface and coordinates DHCPv4 (Options 43 & 125), local authoritative DNS (with USP DNS-SD), a TR-069 CWMP HTTP/SOAP server, and a TR-369 USP Controller (WebSocket, MQTT 3.1.1/5.0, STOMP 1.2) under an explicit Monitor/Provisioning mode boundary.
 
 ```mermaid
 flowchart TD
     GUI["Desktop GUI (Fyne v2, 500ms snapshot ticker)"] --> CTRL["App Controller (internal/app)"]
-    CTRL --> CFG["Config Manager (JSON + DPAPI profiles)"]
+    CLI["CLI / Headless REPL (internal/cli)"] --> CTRL
+    CTRL --> CFG["Config Manager (JSON + DPAPI / AES-GCM secrets)"]
     CTRL --> LOG["Structured Logger (internal/logging, central redaction)"]
-    CTRL --> NET["Windows Network Manager (GetAdaptersAddresses + netsh + recovery.json)"]
-    CTRL --> DHCP["Isolated DHCPv4 Service (internal/dhcp)"]
+    CTRL --> NET["Cross-Platform Network Manager (Win netsh / Linux ip / macOS ifconfig + recovery.json)"]
+    CTRL --> DHCP["Isolated DHCPv4 Service (internal/dhcp: Win/Linux/macOS interface-bound sockets)"]
     CTRL --> DNS["Local DNS Responder (internal/dns, UDP/TCP)"]
     CTRL --> ACS["CWMP HTTP Server (internal/cwmp)"]
     CTRL --> USP["TR-369 USP Controller (internal/usp: WS / MQTT / STOMP + TLS)"]
@@ -43,6 +44,6 @@ flowchart TD
 
 | Status | Components |
 |---|---|
-| **Implemented & Tested** | Config validation & atomic JSON save; Windows DPAPI profile & Connection Request credential encryption; central redaction (`logging`, `security`, `inspector`); Windows adapter enumeration (`GetAdaptersAddresses`); isolation checks; mock-runner `Apply`/`Restore`/firewall; DHCPv4 allocator/handler & loopback DORA; UDP/TCP local DNS; SOAP parser/serializer & safety limits; CWMP HTTP server, session manager (cookie & cookie-less), reaper; full TR-069 RPCs (`GPN`, `GPV`, `SPV`, `AddObject`, `DeleteObject`, `Reboot`, `FactoryReset`, `Download` via `/files/`), Connection Request (`MD5`/`SHA-256` Digest & Basic), `AutoSummon` & `AutoDiscoverTree`; TR-098/TR-181 device registry with write-only secret handling; async RPC queue; provisioning state machine; responsive multi-DPI Fyne 9-tab GUI with inline Device Workspace; synthetic CPE simulator & integration tests. |
-| **Implemented, Needs Hardware Validation** | Physical NIC `netsh` static IP assignment & restoration; Windows Firewall rule creation/cleanup with elevated privileges; live Ethernet broadcast DHCP discovery & physical CPE TR-069 sessions / Connection Request push & tree discovery; HiDPI / low-resolution display rendering on physical Windows 7 machines. |
+| **Implemented & Tested** | Config validation & atomic JSON save; Windows DPAPI + Unix AES-256-GCM secret storage; central redaction (`logging`, `security`, `inspector`); Windows/Linux/macOS adapter enumeration & isolation checks; mock-runner `Apply`/`Restore`/firewall (Windows `netsh`, Linux `ip`, macOS `ifconfig`); DHCPv4 allocator/handler, interface-bound sockets (Windows/Linux/macOS), & loopback DORA; UDP/TCP local DNS; SOAP parser/serializer & safety limits; CWMP HTTP server, session manager, reaper; full TR-069 RPCs (`GPN`, `GPV`, `SPV`, `AddObject`, `DeleteObject`, `Reboot`, `FactoryReset`, `Download` via `/files/`), Connection Request (`MD5`/`SHA-256` Digest & Basic), `AutoSummon` & `AutoDiscoverTree`; TR-369 USP Controller (WS/MQTT/STOMP/TLS/TR-469 Check); TR-098/TR-181 device registry with write-only secret handling; async RPC queue; provisioning state machine; Dual GUI + CLI/REPL mode (`-cli`, `-json`, `miniacs-cli`); synthetic CWMP & USP simulators & integration tests. |
+| **Implemented, Needs Hardware Validation** | Physical NIC static IP assignment & restoration on Windows/Linux/macOS; Windows Firewall rule lifecycle; live Ethernet broadcast DHCP discovery & Linux `AF_PACKET` capture on physical CPEs; HiDPI / low-resolution display rendering on physical Windows 7 / Linux / macOS displays. |
 | **Not Implemented** | `Upload` / `ScheduleInform` RPCs; TLS/HTTPS ACS listener & client certificates; IPv6 (DHCPv6/CWMP over IPv6); persistent database storage (device/task state is intentionally in-memory per session). |

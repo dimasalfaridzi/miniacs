@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package portdetect
 
@@ -12,7 +12,7 @@ type rawHandle = uintptr
 const invalidRawHandle rawHandle = 0
 
 func openRawIPv4Socket(bindIP netip.Addr) (rawHandle, error) {
-	return invalidRawHandle, errors.New("SIO_RCVALL raw socket capture is only supported on Windows")
+	return invalidRawHandle, errors.New("passive raw-socket capture requires Windows (SIO_RCVALL) or Linux (AF_PACKET); use TCP Probe Listeners on macOS")
 }
 
 func readRawPacket(fd rawHandle, buf []byte) (int, bool, error) {

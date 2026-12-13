@@ -1,6 +1,6 @@
 # MiniACS
 
-**MiniACS** is a lightweight, portable Windows (AMD64) desktop utility for **offline TR-069 (CWMP) and TR-369 (USP) CPE laboratory provisioning and diagnostics** of authorized equipment under the operator's administration.
+**MiniACS** is a lightweight, portable cross-platform (**Windows 7 SP1–11**, **Linux**, and **macOS**) GUI & CLI utility for **offline TR-069 (CWMP) and TR-369 (USP) CPE laboratory provisioning and diagnostics** of authorized equipment under the operator's administration.
 
 > **Scope Notice**: MiniACS is an isolated offline lab bench utility. It does **not** implement NAT, Internet Connection Sharing (ICS), IP routing, or external DNS forwarding.
 
@@ -8,8 +8,12 @@
 
 ## Key Features
 
+- **Dual GUI & Headless CLI Mode**:
+  - Run the desktop UI (`MiniACS`) or switch into interactive/headless CLI mode via `-cli`, `-no-prompt`, `-list-adapters`, `-json`, and runtime overrides (`-iface`, `-ip`, `-mask`, `-dhcp`, `-dns`, `-acs`, `-usp`, `-labnet`, `-portdetect`).
+  - Automatically falls back to CLI mode on Linux systems without `DISPLAY` or `WAYLAND_DISPLAY`.
+  - Includes a pure-Go (`CGO_ENABLED=0`) `miniacs-cli` binary with zero OpenGL/X11/GUI dependencies for SSH servers, containers, and embedded hosts.
 - **Isolated Network Services**:
-  - Windows network adapter enumeration and strict isolation validation (blocks interfaces with default gateways or overlapping subnets; saves `recovery.json` for automatic `netsh` IPv4 and temporary firewall cleanup).
+  - Cross-platform network adapter enumeration (Windows `iphlpapi`/`netsh`, Linux Netlink + `/proc/net/route` + `ip`, macOS BSD/`netstat`/`ifconfig`) and strict isolation validation (blocks interfaces with default gateways or overlapping subnets; saves `recovery.json` for automatic IPv4 and Windows firewall cleanup).
   - Built-in isolated DHCPv4 server with TR-069 Option 43, Option 124/125 parsing, and **TR-369 USP DHCP Option 125** advertisement (Enterprise `3561`, sub-options `25`, `26`, `29`).
   - Local authoritative UDP/TCP DNS responder (with custom `A` records, query diagnostics, Catch-All DNS, **USP DNS-SD** `_usp-ctr-{ws,mqtt,stomp}._tcp` `PTR`/`SRV`/`TXT` records, and opt-in Upstream DNS forwarding).
 - **Lab WAN Simulation & Selective TCP Proxy**:
@@ -38,10 +42,24 @@
 
 ## Quick Start (Prebuilt Release)
 
-1. Download or build the release binaries (`dist\win7\MiniACS.exe` for Windows 7 SP1–11, or `dist\MiniACS.exe` on `master` for Windows 10/11).
-2. Run `MiniACS.exe` (or `MiniACS-debug.exe -debug` for console output).
-   - Portable builds include **Mesa3D 26.3.1** (`opengl32.dll`, `libgallium_wgl.dll`, `dxil.dll`) so the GUI renders cleanly even over Windows Remote Desktop (`Microsoft Remote Display Adapter`) or systems with OpenGL 1.1 drivers.
-3. Open the **Network** tab, select an isolated Ethernet adapter connected to your lab CPE (or `Loopback (test mode)` with the built-in simulator), verify **Isolation Check** passes, and start services from **Dashboard**.
+1. Download or build the binaries for your OS (`dist\win7\MiniACS.exe` / `MiniACS-cli.exe` on Windows 7 SP1–11, or Linux/macOS builds).
+2. Run `MiniACS` for desktop GUI (or `MiniACS-debug.exe -debug` on Windows for console output).
+   - Portable Windows builds include **Mesa3D 26.3.1** (`opengl32.dll`, `libgallium_wgl.dll`, `dxil.dll`) so the GUI renders cleanly even over Windows Remote Desktop (`Microsoft Remote Display Adapter`) or systems with OpenGL 1.1 drivers.
+3. Or use CLI / headless mode on any OS (use `miniacs-cli`, or `MiniACS -cli`):
+
+```bash
+# List detected network interfaces as JSON
+miniacs-cli -list-adapters -json
+
+# Start ACS + DHCP + DNS on eth1 interactively (or add -no-prompt for daemons)
+sudo ./miniacs-cli -iface eth1 -ip 192.168.77.1 -mask 255.255.255.0 -dhcp -dns -acs -usp
+
+# Quick loopback test without elevated privileges (DHCP off)
+miniacs-cli -iface loopback -acs -usp
+```
+
+4. On Linux, bind privileged ports (`53`, `67`, `80`) / raw sockets (`AF_PACKET`) either with `sudo` or `sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+eip ./miniacs-cli`. On macOS, run with `sudo` when binding ports `<1024` or assigning static interface IPs.
+5. In GUI or CLI, select an isolated Ethernet adapter connected to your lab CPE (or `Loopback (test mode)` with the built-in simulator), verify **Isolation Check** passes, and start services.
 
 ---
 
@@ -51,16 +69,17 @@
 
 | Branch | Target OS | Toolchain | Output Directory |
 | :--- | :--- | :--- | :--- |
-| **`win7`** *(current)* | Windows 7 SP1 – Windows 11 (x64) | Go 1.20.14 + Fyne v2.4.5 | `dist\win7\` |
+| **`win7`** *(current)* | Windows 7 SP1–11 (x64), Linux (x64/arm64), macOS (arm64/x64) | Go 1.20.14 + Fyne v2.4.5 (+ `CGO_ENABLED=0` for `miniacs-cli`) | `dist\win7\` / `dist\<os>-<arch>\` |
 | **`master`** | Windows 10 / 11 (x64) | Go 1.27+ + Fyne v2.8+ | `dist\` |
 
 ### Prerequisites
 
-- **Go 1.20.14** (for `win7` branch builds targeting Windows 7+ PE subsystem `6`)
-- **MSYS2 / MinGW-w64** (`gcc` on `PATH` for CGO / Fyne builds)
-- Optional: `curl` and `7z` (used by `scripts\fetch-mesa.ps1` when `-IncludeMesa` is passed)
+- **Go 1.20.14** (for `win7` branch builds)
+- **Windows GUI**: MSYS2 / MinGW-w64 (`gcc` on `PATH` for CGO / Fyne builds); optional `curl` and `7z` for `-IncludeMesa`
+- **Linux GUI**: `libgl1-mesa-dev` and `xorg-dev` (`miniacs-cli` needs no C libraries and compiles with `CGO_ENABLED=0`)
+- **macOS GUI**: Xcode Command Line Tools (`miniacs-cli` compiles with `CGO_ENABLED=0`)
 
-### Clone, Test & Build (PowerShell)
+### Clone, Test & Build (PowerShell / Bash)
 
 ```powershell
 git clone -b win7 https://github.com/dimasalfaridzi/miniACS.git
@@ -69,8 +88,13 @@ cd miniACS
 # Run gofmt, go vet, and full test suite (with race detector)
 .\scripts\test.ps1 -Race
 
-# Build standalone static executables (dist\win7\MiniACS.exe + MiniACS-debug.exe)
-.\scripts\build.ps1 -Version 1.7.0-win7 -IncludeMesa
+# Build Windows 7+ static executables (dist\win7\MiniACS.exe, MiniACS-debug.exe, MiniACS-cli.exe)
+.\scripts\build.ps1 -Version 1.8.0-win7 -IncludeMesa
+```
+
+```bash
+# On Linux or macOS (builds dist/<os>-<arch>/MiniACS + miniacs-cli; pass --cli-only to skip Fyne)
+./scripts/build-unix.sh 1.8.0-win7
 ```
 
 ---
@@ -98,8 +122,8 @@ go run ./tests/simulator/cmd/cpesim -url http://127.0.0.1:7547/ -model tr181 -se
 
 ## Project Status
 
-- **Implemented & Tested**: Isolated DHCPv4/DNS/CWMP/USP services, full TR-069 RPC suite (`GPN`, `GPV`, `SPV`, `AddObject`, `DeleteObject`, `Reboot`, `FactoryReset`, `Download`), TR-369 USP Controller (WebSocket, built-in/external MQTT 3.1.1 & 5.0, STOMP 1.2, auto/custom TLS, `GetSupportedDM`/`Get`/`Set`/`Add`/`Delete`/`Operate`, TR-469 Quick Check), DHCP Option 125 & DNS-SD discovery, Connection Request (`MD5`/`SHA-256` Digest & Basic), DPAPI credentials, inline GenieACS-style Device Workspace, multi-DPI UI scaling, synthetic CWMP & USP simulators, integration & race tests, and standalone static Windows 7+ AMD64 packaging.
-- **Needs Physical Hardware Validation**: Elevated `netsh` adapter static IPv4 apply/restore, Windows Firewall rule lifecycle, live Ethernet DHCP broadcast & physical CWMP/USP CPE sessions & discovery timing, and HiDPI / low-resolution rendering on physical Windows 7 machines.
+- **Implemented & Tested**: Cross-platform builds (Windows 7+ AMD64, Linux amd64/arm64, macOS arm64/amd64), Dual GUI + CLI/REPL mode (`-cli`, `-list-adapters`, `-json`, `-no-prompt`, pure-Go `miniacs-cli`), isolated DHCPv4/DNS/CWMP/USP services, full TR-069 RPC suite (`GPN`, `GPV`, `SPV`, `AddObject`, `DeleteObject`, `Reboot`, `FactoryReset`, `Download`), TR-369 USP Controller (WebSocket, built-in/external MQTT 3.1.1 & 5.0, STOMP 1.2, auto/custom TLS, `GetSupportedDM`/`Get`/`Set`/`Add`/`Delete`/`Operate`, TR-469 Quick Check), DHCP Option 125 & DNS-SD discovery, Connection Request (`MD5`/`SHA-256` Digest & Basic), DPAPI / AES-256-GCM credentials, inline GenieACS-style Device Workspace, multi-DPI UI scaling, synthetic CWMP & USP simulators, and integration/race tests.
+- **Needs Physical Hardware Validation**: Elevated NIC static IPv4 apply/restore and firewall rules (`netsh` on Windows, `ip`/`ifconfig` on Linux/macOS), Linux `AF_PACKET` raw sniffer / ICMP responder on physical CPEs, live Ethernet DHCP broadcast & physical CWMP/USP CPE sessions, and HiDPI / low-resolution rendering on physical Windows 7 / Linux / macOS displays.
 - **Not Implemented**: TLS/HTTPS CWMP ACS listener (TLS is implemented for TR-369 USP listeners), IPv6.
 
 ---
@@ -116,4 +140,4 @@ MiniACS is built with and inspired by these open-source projects:
 - **[insomniacslk/dhcp](https://github.com/insomniacslk/dhcp)** — Isolated DHCPv4 server and TR-069 Option 43/125 support.
 - **[Mesa3D](https://www.mesa3d.org/) & [pal1000/mesa-dist-win](https://github.com/pal1000/mesa-dist-win)** — Portable Windows OpenGL builds enabling RDP and legacy-GPU compatibility.
 - **[goversioninfo](https://github.com/josephspurrier/goversioninfo)** — Windows executable icon, manifest, and version-info embedding.
-- **[golang.org/x/sys](https://pkg.go.dev/golang.org/x/sys)** — Windows API bindings (DPAPI, adapter enumeration, UAC elevation).
+- **[golang.org/x/sys](https://pkg.go.dev/golang.org/x/sys)** — OS syscall bindings (Windows DPAPI / adapter enumeration / UAC elevation; Linux/macOS socket & `AF_PACKET` capture helpers).

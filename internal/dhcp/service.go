@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
@@ -36,6 +35,7 @@ type StatusSnapshot struct {
 
 // Options configures the isolated DHCPv4 UDP service.
 type Options struct {
+	InterfaceName        string
 	BindIP               netip.Addr
 	Port                 int // Defaults to 67
 	HandlerConfig        HandlerConfig
@@ -116,22 +116,10 @@ func (s *Service) Start(ctx context.Context) error {
 	s.status = StatusSnapshot{Name: "DHCP", State: StateStarting, Since: time.Now()}
 	s.mu.Unlock()
 
-	bindAddr := fmt.Sprintf("%s:%d", s.opts.BindIP.String(), s.opts.Port)
-	lc := net.ListenConfig{
-		Control: func(network, address string, c syscall.RawConn) error {
-			var sockErr error
-			if err := c.Control(func(fd uintptr) {
-				sockErr = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1)
-			}); err != nil {
-				return err
-			}
-			return sockErr
-		},
-	}
-	pc, err := lc.ListenPacket(ctx, "udp4", bindAddr)
+	pc, err := listenDHCPPacketConn(ctx, s.opts.BindIP, s.opts.Port, s.opts.InterfaceName, s.opts.AllowTestLoopback)
 	if err != nil {
 		s.mu.Lock()
-		s.setErrorLocked(fmt.Errorf("bind dhcp socket %s: %w", bindAddr, err))
+		s.setErrorLocked(fmt.Errorf("bind dhcp socket %s:%d: %w", s.opts.BindIP.String(), s.opts.Port, err))
 		s.mu.Unlock()
 		return err
 	}

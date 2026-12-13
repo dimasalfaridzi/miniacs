@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.8.0-win7] - 2026-12-13
+
+### Added
+- **Cross-Platform Linux & macOS Support**:
+  - **Credentials & Privilege Checks (`internal/security`)**: Added AES-256-GCM encrypted `secret.key` (`0600`) secret storage (`dpapi_unix.go`) alongside Windows DPAPI, plus Unix root (`euid == 0`) / Linux `CAP_NET_ADMIN`+`CAP_NET_RAW` capability checks (`elevation_unix.go`).
+  - **Network Adapter Enumeration & Isolation (`internal/network`)**: Added native Linux (`adapters_linux.go` + `/proc/net/route`) and macOS (`adapters_darwin.go` + `netstat -rn -f inet`) interface discovery, plus Unix `ip`/`ifconfig` IPv4 apply/restore support (`configurator_unix.go`).
+  - **DHCP, Raw Port Sniffer & LabNet Capture (`internal/dhcp`, `internal/portdetect`, `internal/labnet`)**: Added per-interface DHCPv4 socket binding for Linux (`SO_BINDTODEVICE`) and macOS (`SO_REUSEPORT` + `IP_BOUND_IF`), and native Linux `AF_PACKET` raw socket capture for Port Detector and LabNet ICMP Responder (macOS/generic fallback gracefully retains TCP probe listeners and NTP/TCP Proxy without CGO/libpcap).
+- **Dual GUI + CLI Mode (`internal/cli`, `main.go`, `cmd/miniacs-cli`)**:
+  - Added `-cli` mode, `-list-adapters`, `-json` structured JSON output, `-no-prompt` headless service mode, runtime flags (`-iface`, `-ip`, `-mask`, `-dhcp`, `-dns`, `-acs`, `-usp`, `-labnet`, `-portdetect`, `-mode`), and automatic CLI fallback on Linux systems without `DISPLAY` or `WAYLAND_DISPLAY`.
+  - Interactive CLI REPL with Provisioning Mode safety gates (`mode provisioning confirm`), `devices`, `show`, `params`, `refresh`, `summon`, `set`, `add`, `del`, `operate`, `tr469`, `reboot`, `factory-reset ... confirm`, `leases`, `dns`, `ports`, `logs`, `usp`, `portdetect`, `labnet`, `reveal`, `json`, and `save`.
+  - Added pure-Go (`CGO_ENABLED=0`) `cmd/miniacs-cli` binary with zero GUI/X11/OpenGL dependencies for Linux, macOS, and Windows servers/routers/containers.
+- **Multi-OS Packaging & CI (`scripts/build.ps1`, `scripts/build-unix.sh`, `.github/workflows/release-win7.yml`)**:
+  - Added `MiniACS-cli.exe` to `dist\win7\` builds, Unix build script `scripts/build-unix.sh`, and parallel Windows / Linux / macOS release artifact generation on GitHub Actions.
+
 ## [1.7.0-win7] - 2026-12-11
 
 ### Added

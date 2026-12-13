@@ -1,0 +1,169 @@
+//go:build windows
+
+package network
+
+import (
+	"net/netip"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestConfiguratorApplyFirewallAndRestore(t *testing.T) {
+	recPath := filepath.Join(t.TempDir(), "recovery.json")
+	runner := &fakeRunner{}
+	assigned := false
+
+	cfg := &Configurator{
+		Runner: runner,
+		Enumerate: func() ([]Adapter, error) {
+			ips := []netip.Prefix{netip.MustParsePrefix("10.0.0.5/24")}
+			if assigned {
+				ips = []netip.Prefix{netip.MustParsePrefix("192.168.77.1/24")}
+			}
+			return []Adapter{{
+				Index:       5,
+				Name:        "Ethernet 2",
+				GUID:        "{TEST-GUID}",
+				DHCPEnabled: true,
+				OperUp:      true,
+				IPv4:        ips,
+			}}, nil
+		},
+		IsElevated:   func() bool { return true },
+		RecoveryPath: recPath,
+		PollTimeout:  200 * time.Millisecond,
+		PollInterval: 10 * time.Millisecond,
+	}
+
+	orig := Adapter{
+		Index:       5,
+		Name:        "Ethernet 2",
+		GUID:        "{TEST-GUID}",
+		DHCPEnabled: true,
+		OperUp:      true,
+		IPv4:        []netip.Prefix{netip.MustParsePrefix("10.0.0.5/24")},
+	}
+	wrapped := &callbackRunner{inner: runner, onRun: func(name string, args []string) {
+		if len(args) > 5 && args[2] == "set" && args[4] == "name=Ethernet 2" && args[5] == "static" {
+			assigned = true
+		}
+	}}
+	cfg.Runner = wrapped
+
+	if err := cfg.Apply(orig, "192.168.77.1", "255.255.255.0"); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	if err := cfg.AddFirewallRules("192.168.77.1", "255.255.255.0", true, true, 53, true, 7547); err != nil {
+		t.Fatalf("AddFirewallRules failed: %v", err)
+	}
+
+	pend, err := cfg.PendingRecovery()
+	if err != nil || pend == nil {
+		t.Fatalf("expected pending recovery file, got %v %v", pend, err)
+	}
+	if len(pend.FirewallRules) != 4 {
+		t.Fatalf("expected 4 firewall rules recorded, got %v", pend.FirewallRules)
+	}
+
+	if err := cfg.Restore(); err != nil {
+		t.Fatalf("Restore failed: %v", err)
+	}
+	pendAfter, err := cfg.PendingRecovery()
+	if err != nil || pendAfter != nil {
+		t.Fatalf("expected recovery file removed after Restore, got %v %v", pendAfter, err)
+	}
+
+	var sawDHCP, sawDel bool
+	for _, c := range runner.cmds {
+		joined := strings.Join(c.args, " ")
+		if strings.Contains(joined, "source=dhcp") {
+			sawDHCP = true
+		}
+		if strings.Contains(joined, "delete rule name=MiniACS-Temp-ACS") {
+			sawDel = true
+		}
+	}
+	if !sawDHCP || !sawDel {
+		t.Fatalf("missing expected restore commands: dhcp=%v del=%v cmds=%+v", sawDHCP, sawDel, runner.cmds)
+	}
+}
+
+func TestConfiguratorPortDetectFirewallLifecycle(t *testing.T) {
+	recPath := filepath.Join(t.TempDir(), "recovery.json")
+	runner := &fakeRunner{}
+	cfg := &Configurator{
+		Runner:       runner,
+		IsElevated:   func() bool { return true },
+		RecoveryPath: recPath,
+	}
+
+	if err := cfg.AddPortDetectFirewallRule("192.168.77.1", "255.255.255.0", "80,443,8000-8010"); err != nil {
+		t.Fatalf("AddPortDetectFirewallRule: %v", err)
+	}
+	pend, err := cfg.PendingRecovery()
+	if err != nil || pend == nil || len(pend.FirewallRules) != 1 || pend.FirewallRules[0] != PortDetectFirewallRuleName {
+		t.Fatalf("expected PortDetectFirewallRule in recovery.json, got %+v err=%v", pend, err)
+	}
+
+	var sawAdd bool
+	for _, c := range runner.cmds {
+		j := strings.Join(c.args, " ")
+		if strings.Contains(j, "name=MiniACS-Temp-PortDetect") && strings.Contains(j, "localport=80,443,8000-8010") && strings.Contains(j, "remoteip=192.168.77.0/24") {
+			sawAdd = true
+		}
+	}
+	if !sawAdd {
+		t.Fatalf("expected scoped PortDetect add rule command, got %+v", runner.cmds)
+	}
+
+	if err := cfg.RemovePortDetectFirewallRule(); err != nil {
+		t.Fatalf("RemovePortDetectFirewallRule: %v", err)
+	}
+	if pendAfter, err := cfg.PendingRecovery(); err != nil || pendAfter != nil {
+		t.Fatalf("expected empty recovery.json removed after RemovePortDetectFirewallRule, got %+v err=%v", pendAfter, err)
+	}
+}
+
+func TestConfiguratorLabNetFirewallLifecycle(t *testing.T) {
+	recPath := filepath.Join(t.TempDir(), "recovery.json")
+	runner := &fakeRunner{}
+	cfg := &Configurator{
+		Runner:       runner,
+		IsElevated:   func() bool { return true },
+		RecoveryPath: recPath,
+	}
+
+	if err := cfg.AddLabNetFirewallRules("192.168.77.1", "255.255.255.0", true, 123, "8080,8443"); err != nil {
+		t.Fatalf("AddLabNetFirewallRules: %v", err)
+	}
+	pend, err := cfg.PendingRecovery()
+	if err != nil || pend == nil || len(pend.FirewallRules) != 3 {
+		t.Fatalf("expected 3 LabNet firewall rules in recovery.json, got %+v err=%v", pend, err)
+	}
+
+	var sawICMP, sawNTP, sawProxy bool
+	for _, c := range runner.cmds {
+		j := strings.Join(c.args, " ")
+		if strings.Contains(j, "name=MiniACS-Temp-ICMP") && strings.Contains(j, "protocol=icmpv4:8,any") {
+			sawICMP = true
+		}
+		if strings.Contains(j, "name=MiniACS-Temp-NTP") && strings.Contains(j, "localport=123") {
+			sawNTP = true
+		}
+		if strings.Contains(j, "name=MiniACS-Temp-Proxy") && strings.Contains(j, "localport=8080,8443") {
+			sawProxy = true
+		}
+	}
+	if !sawICMP || !sawNTP || !sawProxy {
+		t.Fatalf("missing expected LabNet rules: icmp=%v ntp=%v proxy=%v", sawICMP, sawNTP, sawProxy)
+	}
+
+	if err := cfg.RemoveLabNetFirewallRules(); err != nil {
+		t.Fatalf("RemoveLabNetFirewallRules: %v", err)
+	}
+	if pendAfter, err := cfg.PendingRecovery(); err != nil || pendAfter != nil {
+		t.Fatalf("expected recovery.json cleaned up after RemoveLabNetFirewallRules, got %+v err=%v", pendAfter, err)
+	}
+}

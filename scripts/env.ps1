@@ -2,16 +2,18 @@
 # Prepends C:\msys64\mingw64\bin (for MSYS2 libwinpthread-1.dll) and Go 1.20.14 SDK bin
 # (last Go release targeting Windows 7 SP1 x64).
 
-$mingwBin = 'C:\msys64\mingw64\bin'
-$go20Bin = Join-Path $env:USERPROFILE 'sdk\go1.20.14\bin'
+if ($env:GITHUB_ACTIONS -ne 'true') {
+    $mingwBin = 'C:\msys64\mingw64\bin'
+    $go20Bin = Join-Path $env:USERPROFILE 'sdk\go1.20.14\bin'
 
-$parts = ($env:PATH -split ';') | Where-Object {
-    $_ -and ($_ -ne $mingwBin) -and ($_ -ne $go20Bin)
+    $parts = ($env:PATH -split ';') | Where-Object {
+        $_ -and ($_ -ne $mingwBin) -and ($_ -ne $go20Bin)
+    }
+    $prefix = @()
+    if (Test-Path -LiteralPath $mingwBin) { $prefix += $mingwBin }
+    if (Test-Path -LiteralPath $go20Bin) { $prefix += $go20Bin }
+    $env:PATH = (($prefix + $parts) -join ';')
 }
-$prefix = @()
-if (Test-Path -LiteralPath $mingwBin) { $prefix += $mingwBin }
-if (Test-Path -LiteralPath $go20Bin) { $prefix += $go20Bin }
-$env:PATH = (($prefix + $parts) -join ';')
 
 $env:CGO_ENABLED = '1'
 $env:CC = 'gcc'

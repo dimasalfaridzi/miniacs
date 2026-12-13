@@ -53,7 +53,15 @@ try {
     }
 
     Write-Host '=== Checking PE subsystem and DLL imports on dist\win7\MiniACS.exe ==='
-    $peOut = & 'C:\msys64\mingw64\bin\objdump.exe' -p 'dist\win7\MiniACS.exe'
+    $objdumpCmd = Get-Command objdump.exe -ErrorAction SilentlyContinue
+    if ($objdumpCmd) {
+        $objdumpPath = $objdumpCmd.Source
+    } elseif (Test-Path -LiteralPath 'C:\msys64\mingw64\bin\objdump.exe') {
+        $objdumpPath = 'C:\msys64\mingw64\bin\objdump.exe'
+    } else {
+        throw 'objdump.exe not found in PATH or C:\msys64\mingw64\bin'
+    }
+    $peOut = & $objdumpPath -p 'dist\win7\MiniACS.exe'
     $subMatch = $peOut | Select-String 'MajorSubsystemVersion\s+(\d+)'
     if (-not $subMatch -or [int]$subMatch.Matches[0].Groups[1].Value -gt 6) {
         throw "Expected MajorSubsystemVersion <= 6 for Windows 7 compatibility, got: $subMatch"

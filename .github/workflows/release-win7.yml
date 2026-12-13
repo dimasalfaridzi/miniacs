@@ -1,0 +1,88 @@
+name: Release Win7 Build
+
+on:
+  push:
+    tags:
+      - 'v*-win7'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.7.0-win7)'
+        required: true
+        default: 'v1.7.0-win7'
+
+permissions:
+  contents: write
+
+jobs:
+  release-win7:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.20.14 (Windows 7 PE target)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.20.14'
+
+      - name: Set up MSYS2 MinGW-w64 GCC & Binutils
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+
+      - name: Configure Windows PATH for MinGW and 7-Zip
+        shell: pwsh
+        run: |
+          $mingw = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'mingw64\bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $mingw
+          if (Test-Path 'C:\Program Files\7-Zip') {
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\7-Zip'
+          }
+          $tag = '${{ github.event.inputs.tag }}'
+          if (-not $tag) {
+            $tag = '${{ github.ref_name }}'
+          }
+          $ver = $tag -replace '^v', ''
+          Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_TAG=$tag"
+          Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_VER=$ver"
+
+      - name: Build, test, and verify Windows 7 binaries
+        shell: powershell
+        run: |
+          .\scripts\build.ps1 -Version $env:RELEASE_VER -IncludeMesa
+
+      - name: Package portable Win7 archive
+        shell: pwsh
+        run: |
+          $zipPath = "dist\win7\MiniACS-$($env:RELEASE_TAG)-portable.zip"
+          $items = @(
+            'dist\win7\MiniACS.exe',
+            'dist\win7\MiniACS-debug.exe',
+            'dist\win7\opengl32.dll',
+            'dist\win7\libgallium_wgl.dll',
+            'dist\win7\dxil.dll',
+            'dist\win7\MESA3D-NOTICE.txt',
+            'dist\win7\SHA256SUMS.txt'
+          )
+          Compress-Archive -Path $items -DestinationPath $zipPath -Force
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Add-Content -LiteralPath 'dist\win7\SHA256SUMS.txt' -Value ("{0}  {1}" -f $zipHash, (Split-Path -Leaf $zipPath)) -Encoding Ascii
+
+      - name: Publish GitHub Release with compiled executables
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: MiniACS ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            dist/win7/MiniACS.exe
+            dist/win7/MiniACS-debug.exe
+            dist/win7/MiniACS-*-portable.zip
+            dist/win7/SHA256SUMS.txt

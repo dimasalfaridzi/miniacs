@@ -25,7 +25,7 @@ New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 try {
     $arcPath = Join-Path $tmpDir $archiveName
     Write-Host "Downloading Mesa3D $mesaVersion ($archiveName)..."
-    & curl.exe -fL --retry 3 -o $arcPath $downloadUrl
+    & curl.exe -fsSL --retry 3 -o $arcPath $downloadUrl
     if ($LASTEXITCODE -ne 0) {
         throw "curl failed downloading Mesa3D (exit=$LASTEXITCODE)"
     }

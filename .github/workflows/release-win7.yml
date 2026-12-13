@@ -32,6 +32,7 @@ jobs:
         with:
           msystem: MINGW64
           update: false
+          suppress-deprecation-warnings: msystem-mingw64
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-binutils
@@ -53,8 +54,14 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_VER=$ver"
 
       - name: Build, test, and verify Windows 7 binaries
-        shell: powershell
+        shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          go version
+          gcc --version
+          objdump --version
+          go mod download
+          if ($LASTEXITCODE -ne 0) { throw "go mod download failed ($LASTEXITCODE)" }
           .\scripts\build.ps1 -Version $env:RELEASE_VER -IncludeMesa
 
       - name: Package portable Win7 archive
